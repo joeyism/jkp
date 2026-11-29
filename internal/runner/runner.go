@@ -62,12 +62,13 @@ type Config struct {
 	Harness string
 
 	// IRC transport.
-	IRCHost     string
-	IRCPort     int
-	IRCTLS      bool
-	IRCCertFP   string
-	IRCPassword string
-	Channels    []string
+	IRCHost                       string
+	IRCPort                       int
+	IRCTLS                        bool
+	IRCCertFP                     string
+	IRCNickIsAuthenticatedAccount bool
+	IRCPassword                   string
+	Channels                      []string
 
 	// LogLevel controls progress output.
 	Log io.Writer
@@ -84,9 +85,12 @@ type Config struct {
 	ControlOpenCodeURL string
 	ControlLogFile     string
 	// MintGuests enables shared-invite guest minting on the host.
-	MintGuests bool
-	JoinNick   string
-	MintGuest  func() (nick, password string, err error)
+	MintGuests     bool
+	JoinNick       string
+	MintGuest      func() (nick, password string, err error)
+	AllowedAccount func(string) bool
+	TrackGuest     func(string) error
+	CanMintGuest   func() bool
 }
 
 // Run connects to IRC, binds the harness adapter, and processes events until
@@ -104,16 +108,16 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			fmt.Fprintf(cfg.Log, format+"\n", args...)
 		}
 	}
-
 	client := irc.NewRealClient(irc.RealConfig{
-		Host:     cfg.IRCHost,
-		Port:     cfg.IRCPort,
-		TLS:      cfg.IRCTLS,
-		CertFP:   cfg.IRCCertFP,
-		Nick:     cfg.EndpointID,
-		Account:  cfg.EndpointID,
-		Password: cfg.IRCPassword,
-		Channels: cfg.Channels,
+		Host:                       cfg.IRCHost,
+		Port:                       cfg.IRCPort,
+		TLS:                        cfg.IRCTLS,
+		CertFP:                     cfg.IRCCertFP,
+		NickIsAuthenticatedAccount: cfg.IRCNickIsAuthenticatedAccount,
+		Nick:                       cfg.EndpointID,
+		Account:                    cfg.EndpointID,
+		Password:                   cfg.IRCPassword,
+		Channels:                   cfg.Channels,
 		OnServerError: func(command, detail string) {
 			go func() {
 				serverErrorCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -167,6 +171,9 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			return fmt.Errorf("host guest minting requires a join nick and account minter")
 		}
 		room = newHostRoom(cfg.EndpointID, cfg.JoinNick, guestMinterFunc(cfg.MintGuest), client, client.Monitor, logf)
+		room.allowed = cfg.AllowedAccount
+		room.trackGuest = cfg.TrackGuest
+		room.canMintGuest = cfg.CanMintGuest
 		go func() {
 			for presence := range client.Presence() {
 				room.HandlePresence(presence)
@@ -286,6 +293,10 @@ func handleReply(ctx context.Context, cfg Config, client messageSender, h Harnes
 		// ParseReply already handles a leading local-only marker before sends.
 		return
 	case jkpclient.ActionAckOnly:
+		if protocol.IsHumanAccount(ev.Sender.Account) {
+			deliverReply(ctx, cfg, client, h, ev, decision.Body, logf)
+			return
+		}
 		logf("jkp: skipped acknowledgement-only reply to %s", ev.ReplyTarget())
 		return
 	case jkpclient.ActionEmpty:
@@ -299,6 +310,7 @@ func deliverReply(ctx context.Context, cfg Config, client messageSender, h Harne
 	out := protocol.OutboundMessage{
 		ID: "run-reply-" + ev.ID, EndpointID: coreEndpointID(cfg),
 		Kind: ev.Kind, Target: ev.ReplyTarget(), Body: text, InReplyTo: ev.ID,
+		PlainLines: protocol.IsHumanAccount(ev.Sender.Account),
 	}
 	if err := client.Send(out); err == nil {
 		logf("jkp: -> %s: %s", out.Target, truncate(text, 80))

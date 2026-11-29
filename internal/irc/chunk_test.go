@@ -14,6 +14,24 @@ func TestSplitBodyKeepsShortMessagesUnframed(t *testing.T) {
 	}
 }
 
+func TestSplitPlainLinesPreservesLineBreaksWithoutAgentFrames(t *testing.T) {
+	parts := splitPlainLines("line 1\n\nfunc main() {\n\tfmt.Println(1)\n}")
+	want := []string{"line 1", " ", "func main() {", "\tfmt.Println(1)", "}"}
+	if len(parts) != len(want) {
+		t.Fatalf("parts = %#v", parts)
+	}
+	for i := range want {
+		if parts[i] != want[i] {
+			t.Fatalf("part %d = %q, want %q", i, parts[i], want[i])
+		}
+	}
+	for _, part := range splitPlainLines(strings.Repeat("x", 800)) {
+		if len(part) > maxIRCBody || strings.HasPrefix(part, chunkPrefix) {
+			t.Fatalf("bad plain chunk %q", part)
+		}
+	}
+}
+
 func TestSplitBodyChunksLongMessagesUnderIRCLimit(t *testing.T) {
 	body := strings.Repeat("abcdefghij", 80) // 800 bytes
 	parts := splitBody(body)

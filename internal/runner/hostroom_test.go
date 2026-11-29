@@ -90,6 +90,43 @@ func TestJoinRequestFromNonJoinNickIsDropped(t *testing.T) {
 	}
 }
 
+func TestJoinRequestsAreRateLimitedBeforeMinting(t *testing.T) {
+	minter, sender := &testMinter{}, &testHostSender{}
+	hr := newHostRoom("host", "join", minter, sender, nil, nil)
+	for i := 0; i < 6; i++ {
+		req, _, err := joinproto.NewRequest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := dmEvent("join", joinproto.FormatJoin(req))
+		ev.ID = fmt.Sprintf("join-%d", i)
+		hr.HandleInbound(ev)
+	}
+	if minter.next != 5 {
+		t.Fatalf("minted %d guests, want rate limit at 5", minter.next)
+	}
+	if len(sender.snapshot()) != 6 {
+		t.Fatalf("grants+denial = %d", len(sender.snapshot()))
+	}
+}
+
+func TestJoinRequestHonorsRoomGuestCapacity(t *testing.T) {
+	minter, sender := &testMinter{}, &testHostSender{}
+	hr := newHostRoom("host", "join", minter, sender, nil, nil)
+	hr.canMintGuest = func() bool { return false }
+	req, _, err := joinproto.NewRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr.HandleInbound(dmEvent("join", joinproto.FormatJoin(req)))
+	if minter.next != 0 {
+		t.Fatal("guest account minted after reaching room capacity")
+	}
+	if len(sender.snapshot()) != 1 {
+		t.Fatal("expected one join denial")
+	}
+}
+
 func TestPlainTextFromJoinNickIsDropped(t *testing.T) {
 	sender := &testHostSender{}
 	hr := newHostRoom("host", "join", &testMinter{}, sender, func(string) error { return nil }, nil)
@@ -184,6 +221,26 @@ func TestGuestDMUpdatesLastSpeaker(t *testing.T) {
 	}
 }
 
+func TestHostRoomDropsUnauthenticatedMessages(t *testing.T) {
+	sender := &testHostSender{}
+	hr := newHostRoom("host", "join", &testMinter{}, sender, nil, nil)
+	ev := dmEvent("stranger", "inject this")
+	ev.Sender.Account = ""
+	if hr.HandleInbound(ev) {
+		t.Fatal("unauthenticated message was forwarded")
+	}
+	if len(sender.snapshot()) != 0 || len(hr.Roster().Guests) != 0 {
+		t.Fatal("unauthenticated sender changed host state")
+	}
+}
+
+func TestHostRoomRejectsOperatorAccountAsParticipant(t *testing.T) {
+	hr := newHostRoom("host", "join", &testMinter{}, &testHostSender{}, nil, nil)
+	if hr.HandleInbound(dmEvent("jkpsetup", "operator text")) {
+		t.Fatal("internal operator account was admitted as a room participant")
+	}
+}
+
 func TestPresenceOfflineRemovesGuest(t *testing.T) {
 	hr := newHostRoom("host", "join", &testMinter{}, &testHostSender{}, func(string) error { return nil }, nil)
 	hr.roster.Spoke("g1")
@@ -218,7 +275,7 @@ func TestHostSayResolvesThroughRoster(t *testing.T) {
 }
 
 func dmEvent(nick, body string) protocol.InboundEvent {
-	return protocol.InboundEvent{ID: "evt-" + nick, EndpointID: "host", Kind: protocol.KindDM, Target: "host", Sender: protocol.Identity{Nick: nick}, Body: body}
+	return protocol.InboundEvent{ID: "evt-" + nick, EndpointID: "host", Kind: protocol.KindDM, Target: "host", Sender: protocol.Identity{Nick: nick, Account: nick}, Body: body}
 }
 
 func sameStrings(a, b []string) bool {

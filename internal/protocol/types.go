@@ -5,6 +5,8 @@
 // reply completion are distinct states; nothing in this package conflates them.
 package protocol
 
+import "strings"
+
 // Version is the contract version this core and adapters negotiate on.
 const Version = "1.0.0"
 
@@ -13,6 +15,15 @@ const MaxBodyBytes = 16_384
 
 // SafeSplitBytes leaves room below MaxBodyBytes when an agent splits a reply.
 const SafeSplitBytes = 15_000
+
+// IsOwnerAccount identifies the room owner's dedicated IRC account.
+func IsOwnerAccount(account string) bool { return account == "owner" }
+
+// IsHumanAccount identifies human IRC users who use the regular IRC client
+// interface rather than a jkp agent identity.
+func IsHumanAccount(account string) bool {
+	return IsOwnerAccount(account) || strings.HasPrefix(account, "u_")
+}
 
 // Kind classifies a conversation coordinate.
 type Kind string
@@ -85,4 +96,6 @@ type OutboundMessage struct {
 	InReplyTo  string     `json:"in_reply_to"`
 	// HumanInitiated is set only by the local control path for jkp say.
 	HumanInitiated bool `json:"human_initiated,omitempty"`
+	// PlainLines disables jkp-specific framing for stock IRC clients.
+	PlainLines bool `json:"plain_lines,omitempty"`
 }

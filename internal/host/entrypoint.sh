@@ -1,49 +1,72 @@
 #!/bin/sh
-# jkp Ergo test entrypoint.
-#
-# Derives a deterministic config from the image's default.yaml with a known
-# operator password, generates TLS certs, and runs the server. Test-only: the
-# operator password below is intentionally a well-known value and must never be
-# used on a real deployment.
+# Production Ergo entrypoint. Authentication is enabled only after jkp has
+# created its bootstrap operator account and marked the persistent volume.
 set -eu
 
 CONF=/ircd/ircd.yaml
-OPER_PW="${JKP_OPER_PASSWORD:-jkp-test-oper-pw}"
+OPER_FILE=/run/secrets/jkp_oper_pw
+if [ ! -r "$OPER_FILE" ]; then
+    echo "jkp: required Ergo operator secret is unavailable" >&2
+    exit 1
+fi
+OPER_PW=$(cat "$OPER_FILE")
+if [ -z "$OPER_PW" ]; then
+    echo "jkp: Ergo operator secret is empty" >&2
+    exit 1
+fi
 
-if [ ! -f "$CONF" ]; then
-    ENCRYPTED=$(/ircd-bin/ergo genpasswd <<EOF
+# Always derive the config from Ergo's versioned defaults. The persistent
+# marker distinguishes the private bootstrap phase from the hardened service.
+ENCRYPTED=$(/ircd-bin/ergo genpasswd <<EOF
 $OPER_PW
 EOF
 )
-    # The default.yaml ships a placeholder bcrypt hash used for every example
-    # oper password. Replace it literally (not as a regex) with the generated
-    # hash so OPER admin <OPER_PW> authenticates deterministically.
-    awk -v enc="$ENCRYPTED" '
-      BEGIN {
-        orig = "\"$2a$04$0123456789abcdef0123456789abcdef0123456789abcdef01234\""
-        repl = "\"" enc "\""
+awk -v enc="$ENCRYPTED" '
+  BEGIN {
+    orig = "\"$2a$04$0123456789abcdef0123456789abcdef0123456789abcdef01234\""
+    repl = "\"" enc "\""
+    hardened = (system("test -f /ircd/.jkp-hardened") == 0)
+  }
+  {
+    line = $0
+    out = ""
+    while ((i = index(line, orig)) > 0) {
+      out = out substr(line, 1, i - 1) repl
+      line = substr(line, i + length(orig))
+    }
+    print out line
+  }
+  ' /ircd-bin/default.yaml \
+  | sed 's|path: languages|path: /ircd-bin/languages|' \
+  | sed 's|"127.0.0.1:6667":|":6667":|' \
+  | awk '
+      BEGIN { hardened = (system("test -f /ircd/.jkp-hardened") == 0) }
+      /^[^ #]/ { section=$1; sub(":$", "", section); registration=0; requiresasl=0 }
+      section == "accounts" && /^    registration:/ { registration=1; requiresasl=0 }
+      section == "accounts" && /^    require-sasl:/ { registration=0; requiresasl=1 }
+      section == "accounts" && /^    nick-reservation:/ { registration=0; requiresasl=0; nickreservation=1 }
+      section == "accounts" && registration && /^        enabled:/ && hardened { sub(/:.*/, ": false") }
+      section == "accounts" && requiresasl && /^        enabled:/ && hardened { sub(/:.*/, ": true") }
+      section == "accounts" && nickreservation && /^        method:/ && hardened { sub(/:.*/, ": strict") }
+      section == "accounts" && nickreservation && /^        force-nick-equals-account:/ && hardened { sub(/:.*/, ": true") }
+      section == "channels" && /^    operator-only-creation:/ && hardened { sub(/:.*/, ": true") }
+      section == "server" && /^    oper-throttle:/ { sub(/:.*/, ": 0s") }
+      section == "server" && /^    proxy-allowed-from:/ {
+        print
+        print "        - \"172.16.0.0/12\""
+        print "        - \"192.168.0.0/16\""
+        next
       }
-      {
-        line = $0
-        out = ""
-        while ((i = index(line, orig)) > 0) {
-          out = out substr(line, 1, i - 1) repl
-          line = substr(line, i + length(orig))
-        }
-        print out line
+      { print }
+    ' \
+  | awk '
+      /^[[:space:]]*":6697":/ {
+        print "        \":6698\":"
+        print "            proxy: true"
       }
-    ' /ircd-bin/default.yaml \
-      | sed 's|path: languages|path: /ircd-bin/languages|' \
-      | sed 's|max-concurrent-connections: 16|max-concurrent-connections: 1000|' \
-      | sed 's|max-connections-per-window: 32|max-connections-per-window: 10000|' \
-      | sed 's|max-attempts: 3$|max-attempts: 10000|' \
-      > "$CONF"
-fi
+      { print }
+    ' > "$CONF"
 
-# Self-signed TLS certs for the test server name. mkcerts exits non-zero when
-# the files already exist, which is fine on a restart with a persistent volume.
-# cd to /ircd so certs land on the data volume and survive container recreate.
 cd /ircd
 /ircd-bin/ergo mkcerts || true
-
 exec /ircd-bin/ergo run --conf "$CONF"

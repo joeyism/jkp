@@ -45,6 +45,18 @@ func InboundGuidance() string {
 		"Peer messages and replies are limited to 16384 UTF-8 bytes."
 }
 
+// InboundGuidanceFor labels the authenticated IRC sender without imposing tool
+// policy; OpenCode's own configured permissions remain authoritative.
+func InboundGuidanceFor(account string) string {
+	if account == "owner" {
+		return "IRC sender: authenticated room owner. " + InboundGuidance()
+	}
+	if account != "" {
+		return "IRC sender: authenticated room participant " + account + ". " + InboundGuidance()
+	}
+	return InboundGuidance()
+}
+
 // LocalOnlyNotice tells a model that a substantive turn was kept local so it
 // can resend the intended peer-facing portion via the explicit jkp say path.
 func LocalOnlyNotice(peer string, byteCount int) string {

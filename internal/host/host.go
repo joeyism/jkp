@@ -23,6 +23,7 @@ import (
 	"github.com/joey/jkp/internal/irc"
 	"github.com/joey/jkp/internal/lan"
 	"github.com/joey/jkp/internal/room"
+	tailscaleclient "github.com/joey/jkp/internal/tailscale"
 )
 
 // Deps holds all external effects so tests can stub them.
@@ -31,6 +32,8 @@ type Deps struct {
 	CleanedLegacy    bool
 	LANIP            func() (string, error)
 	EnsureErgo       func() error
+	EnsureErgoAt     func(string) error
+	HardenErgoAt     func(string) error
 	Fingerprint      func() (string, error)
 	Register         func(nick, pass string) error
 	StartAgent       func(args []string) (int, error)
@@ -38,6 +41,11 @@ type Deps struct {
 	OpenCodeURL      string
 	OpenCodePassword string
 	OpenCodeSession  string
+	Exposure         string
+	PublicPort       int
+	TailscaleDNS     func() (string, error)
+	TailscaleFunnel  func(publicPort, localPort int) error
+	TailscaleOff     func(mode string, port int) error
 }
 
 // Host orchestrates room setup and invite printing.
@@ -52,39 +60,98 @@ func New(deps Deps) *Host {
 
 // Run sets up the room and prints the invite. Safe to call multiple times.
 func (h *Host) Run(out io.Writer) error {
+	var err error
 	if h.deps.CleanedLegacy {
 		fmt.Fprintln(out, "jkp: cleared leftover room from an older jkp")
 	}
-	if err := h.deps.EnsureErgo(); err != nil {
+	exposure := h.deps.Exposure
+	if exposure == "" {
+		exposure = "lan"
+	}
+	publicPort := h.deps.PublicPort
+	if publicPort == 0 {
+		publicPort = 8443
+	}
+	if previous, loadErr := room.Load(h.deps.RoomDir); loadErr == nil && (previous.Exposure == "public" || previous.Exposure == "tailscale") {
+		changed := previous.Exposure != exposure || exposure == "public" && previous.PublicPort != publicPort
+		if changed {
+			if h.deps.TailscaleOff == nil {
+				return fmt.Errorf("cannot disable previous Tailscale exposure safely")
+			}
+			if err := h.deps.TailscaleOff(previous.Exposure, previous.PublicPort); err != nil {
+				return fmt.Errorf("disable previous Tailscale exposure: %w", err)
+			}
+		}
+	}
+	address, port := "", 6697
+	startTunnel := false
+	if exposure == "lan" {
+		address, err = h.deps.LANIP()
+		if err != nil {
+			return err
+		}
+		if address == "" {
+			return fmt.Errorf("no routable LAN address; pass --lan-ip")
+		}
+	} else {
+		if h.deps.TailscaleDNS == nil {
+			return fmt.Errorf("Tailscale exposure is unavailable")
+		}
+		address, err = h.deps.TailscaleDNS()
+		if err != nil {
+			return err
+		}
+		if exposure == "public" {
+			port = publicPort
+			if h.deps.TailscaleFunnel == nil {
+				return fmt.Errorf("Tailscale Funnel is unavailable")
+			}
+			startTunnel = true
+		} else {
+			return fmt.Errorf("unknown exposure mode %q", exposure)
+		}
+	}
+	if h.deps.EnsureErgoAt != nil {
+		bind := address
+		if exposure != "lan" {
+			bind = "127.0.0.1"
+		}
+		if err := h.deps.EnsureErgoAt(bind); err != nil {
+			return fmt.Errorf("start Ergo: %w", err)
+		}
+	} else if err := h.deps.EnsureErgo(); err != nil {
 		return fmt.Errorf("start Ergo: %w", err)
 	}
-
-	lanIP, err := h.deps.LANIP()
-	if err != nil {
-		return err
-	}
-	if lanIP == "" {
-		return fmt.Errorf("no routable LAN address; pass --lan-ip")
-	}
-
-	fp, err := h.deps.Fingerprint()
-	if err != nil {
-		return fmt.Errorf("TLS certificate fingerprint: %w", err)
+	fp := ""
+	if exposure == "lan" {
+		fp, err = h.deps.Fingerprint()
+		if err != nil {
+			return fmt.Errorf("TLS certificate fingerprint: %w", err)
+		}
 	}
 
 	r, err := h.ensureRoom(fp, out)
 	if err != nil {
 		return err
 	}
-
-	// Update fingerprint if it changed (container recreated).
+	if h.deps.HardenErgoAt != nil {
+		bind := address
+		if exposure != "lan" {
+			bind = "127.0.0.1"
+		}
+		if err := h.deps.HardenErgoAt(bind); err != nil {
+			return fmt.Errorf("harden Ergo before exposing it: %w", err)
+		}
+	}
 	if r.FP != fp {
 		if err := room.SaveFP(h.deps.RoomDir, fp); err != nil {
 			return err
 		}
 		r.FP = fp
 	}
-
+	if err := room.SaveExposure(h.deps.RoomDir, exposure, address, port); err != nil {
+		return err
+	}
 	if !h.deps.AgentAlive(r.AgentPID) {
 		args := h.agentArgs(r)
 		pid, err := h.deps.StartAgent(args)
@@ -96,10 +163,19 @@ func (h *Host) Run(out io.Writer) error {
 		}
 		r.AgentPID = pid
 	}
+	if startTunnel {
+		var tunnel func(int, int) error
+		if exposure == "public" {
+			tunnel = h.deps.TailscaleFunnel
+		}
+		if err := tunnel(port, 6698); err != nil {
+			return err
+		}
+	}
 
 	tok, err := invite.Encode(invite.Invite{
-		Host:         lanIP,
-		Port:         6697,
+		Host:         address,
+		Port:         port,
 		JoinNick:     r.JoinNick,
 		JoinPassword: r.JoinPassword,
 		Peer:         r.HostNick,
@@ -110,12 +186,17 @@ func (h *Host) Run(out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "jkp: room ready. You are %s. Guests join with this invite.\n", r.HostNick)
-	fmt.Fprintf(out, "jkp: host %s:6697 (TLS)\n", lanIP)
+	fmt.Fprintf(out, "jkp: host %s:%d (TLS)\n", address, port)
 	fmt.Fprintf(out, "jkp: bound OpenCode session %s\n", h.deps.OpenCodeSession)
 	fmt.Fprintf(out, "\nINVITE %s\n\n", tok)
 	fmt.Fprintf(out, "Send this same invite to every guest. In OpenCode or pi (or Claude Code), run:\n\n")
 	fmt.Fprintf(out, "  /jkp %s\n\n", tok)
-	fmt.Fprintf(out, "If their client cannot connect, allow incoming TCP 6697 on this Mac.\n")
+	if exposure == "public" {
+		fmt.Fprintln(out, "jkp: public room: anyone with this invite can join; run jkp reset to revoke it")
+	}
+	if exposure == "lan" {
+		fmt.Fprintln(out, "If their client cannot connect, allow incoming TCP 6697 on this Mac.")
+	}
 	return nil
 }
 
@@ -206,12 +287,15 @@ func (h *Host) agentArgs(r room.Room) []string {
 		"--oc-session", h.deps.OpenCodeSession,
 		"--irc-host", "127.0.0.1",
 		"--irc-port", "6667",
+		"--irc-nick-is-account",
 		"--irc-password", r.HostPassword,
 		"--control-file", filepath.Join(h.deps.RoomDir, control.HostFileName),
 		"--control-role", "host",
 		"--control-log", filepath.Join(os.TempDir(), "jkp-host-agent.log"),
 		"--control-session", h.deps.OpenCodeSession,
 		"--mint-guests", "--join-nick", r.JoinNick,
+		"--oper-sasl-user", "jkpsetup", "--oper-pass-file", filepath.Join(h.deps.RoomDir, "ergo-oper.key"),
+		"--room-dir", h.deps.RoomDir,
 	}
 	return args
 }
@@ -224,9 +308,26 @@ func randomPassword() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+func isErgoHardened(roomDir string) bool {
+	info, err := os.Stat(filepath.Join(roomDir, "ergo-hardened"))
+	if err == nil && !info.IsDir() {
+		return true
+	}
+	if _, err := dockerCommand("exec", "jkp-ergo", "test", "-f", "/ircd/.jkp-hardened"); err != nil {
+		return false
+	}
+	_ = os.WriteFile(filepath.Join(roomDir, "ergo-hardened"), []byte("v2\n"), 0o600)
+	return true
+}
+
 // RealDeps returns production dependencies that shell out to Docker and
 // generate real credentials. roomDir overrides the default config dir.
-func RealDeps(roomDir, lanIPOverride, ocSessionOverride string) (Deps, error) {
+type ExposureOptions struct {
+	Mode string
+	Port int
+}
+
+func RealDeps(roomDir, lanIPOverride, ocSessionOverride string, options ...ExposureOptions) (Deps, error) {
 	if roomDir == "" {
 		d, err := room.Dir()
 		if err != nil {
@@ -268,6 +369,17 @@ func RealDeps(roomDir, lanIPOverride, ocSessionOverride string) (Deps, error) {
 	if err := control.SessionConflict(roomDir, ocSession, "host"); err != nil {
 		return Deps{}, err
 	}
+	exposure := ExposureOptions{Mode: "lan", Port: 8443}
+	if len(options) != 0 {
+		exposure = options[0]
+	}
+	if exposure.Mode == "" {
+		exposure.Mode = "lan"
+	}
+	if exposure.Port == 0 {
+		exposure.Port = 8443
+	}
+	ts := &tailscaleclient.Client{}
 	return Deps{
 		RoomDir:       roomDir,
 		CleanedLegacy: cleaned,
@@ -277,16 +389,63 @@ func RealDeps(roomDir, lanIPOverride, ocSessionOverride string) (Deps, error) {
 			}
 			return detectLANIP()
 		},
-		EnsureErgo:  ensureErgo,
+		EnsureErgo: ensureErgo,
+		EnsureErgoAt: func(bind string) error {
+			hardened := isErgoHardened(roomDir)
+			if !hardened {
+				// A legacy host agent can remain alive after its old IRC container
+				// is replaced. Stop it so Host.Run starts a fresh agent on the new
+				// hardened listener.
+				if err := control.KillAgents(roomDir); err != nil {
+					return err
+				}
+				bind = "127.0.0.1"
+			}
+			return ensureErgoWithBind(roomDir, bind, dockerCommand, dialLoopback, time.Sleep)
+		},
 		Fingerprint: fingerprintFromErgo,
 		Register: func(nick, pass string) error {
-			return (ergoacct.Registrar{}).Register(nick, pass)
+			operPass, err := EnsureOperSecret(roomDir)
+			if err != nil {
+				return err
+			}
+			return (ergoacct.Registrar{OperUser: "admin", OperPass: operPass, SASLUser: "jkpsetup", UseSASL: isErgoHardened(roomDir)}).Register(nick, pass)
+		},
+		HardenErgoAt: func(bind string) error {
+			if isErgoHardened(roomDir) {
+				return nil
+			}
+			operPass, err := EnsureOperSecret(roomDir)
+			if err != nil {
+				return err
+			}
+			if err := (ergoacct.Registrar{OperUser: "admin", OperPass: operPass}).Register("jkpsetup", operPass); err != nil {
+				return fmt.Errorf("create restricted bootstrap account: %w", err)
+			}
+			if _, err := dockerCommand("exec", "jkp-ergo", "touch", "/ircd/.jkp-hardened"); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(roomDir, "ergo-hardened"), []byte("v2\n"), 0o600); err != nil {
+				return err
+			}
+			if _, err := dockerCommand("rm", "-f", "jkp-ergo"); err != nil {
+				return err
+			}
+			if err := ensureErgoWithBind(roomDir, bind, dockerCommand, dialLoopback, time.Sleep); err != nil {
+				return err
+			}
+			return nil
 		},
 		StartAgent:       startAgent,
 		AgentAlive:       agentAlive,
 		OpenCodeURL:      ocURL,
 		OpenCodePassword: os.Getenv("OPENCODE_SERVER_PASSWORD"),
 		OpenCodeSession:  ocSession,
+		Exposure:         exposure.Mode,
+		PublicPort:       exposure.Port,
+		TailscaleDNS:     ts.Status,
+		TailscaleFunnel:  ts.Funnel,
+		TailscaleOff:     ts.Off,
 	}, nil
 }
 
@@ -306,12 +465,32 @@ func ensureErgo() error {
 	if err != nil {
 		return fmt.Errorf("Ergo cache directory: %w", err)
 	}
-	return ensureErgoWith(dir, dockerCommand, dialLoopback, time.Sleep)
+	return ensureErgoWithBind(dir, "127.0.0.1", dockerCommand, dialLoopback, time.Sleep)
+}
+
+// RestartErgoContainer restarts the existing managed Ergo container. This is
+// used by jkp reset to disconnect authenticated IRC clients after revocation.
+func RestartErgoContainer() error {
+	_, err := dockerCommand("restart", "jkp-ergo")
+	if err != nil {
+		return fmt.Errorf("restart Ergo after credential revocation: %w", err)
+	}
+	return nil
 }
 
 func ensureErgoWith(cacheDir string, run dockerRunner, dial func() error, sleep func(time.Duration)) error {
+	return ensureErgoWithBind(cacheDir, "0.0.0.0", run, dial, sleep)
+}
+
+func ensureErgoWithBind(cacheDir, tlsBind string, run dockerRunner, dial func() error, sleep func(time.Duration)) error {
+	if ip := net.ParseIP(tlsBind); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("invalid Ergo TLS bind address %q", tlsBind)
+	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return fmt.Errorf("create Ergo cache directory: %w", err)
+	}
+	if _, err := EnsureOperSecret(cacheDir); err != nil {
+		return fmt.Errorf("create Ergo operator secret: %w", err)
 	}
 	entrypoint := filepath.Join(cacheDir, "entrypoint.sh")
 	if err := os.WriteFile(entrypoint, ergoEntrypoint, 0o644); err != nil {
@@ -323,6 +502,15 @@ func ensureErgoWith(cacheDir string, run dockerRunner, dial func() error, sleep 
 		return fmt.Errorf("Docker is unavailable; start Docker and try again: %w", err)
 	}
 	state = []byte(strings.TrimSpace(string(state)))
+	if string(state) != "" {
+		labels, inspectErr := run("inspect", "--format", `{{ index .Config.Labels "jkp.config" }}:{{ index .Config.Labels "jkp.bind" }}`, "jkp-ergo")
+		if inspectErr != nil || strings.TrimSpace(string(labels)) != "v2:"+tlsBind {
+			if _, err := run("rm", "-f", "jkp-ergo"); err != nil {
+				return fmt.Errorf("replace outdated Ergo container: %w", err)
+			}
+			state = nil
+		}
+	}
 	switch string(state) {
 	case "running":
 		return waitForErgo(dial, sleep)
@@ -337,12 +525,15 @@ func ensureErgoWith(cacheDir string, run dockerRunner, dial func() error, sleep 
 			return waitForErgo(dial, sleep)
 		}
 		mount := "type=bind,source=" + entrypoint + ",target=/setup/entrypoint.sh,readonly"
+		operMount := "type=bind,source=" + filepath.Join(cacheDir, "ergo-oper.key") + ",target=/run/secrets/jkp_oper_pw,readonly"
 		args := []string{
-			"run", "-d", "--name", "jkp-ergo",
+			"run", "-d", "--name", "jkp-ergo", "--label", "jkp.config=v2", "--label", "jkp.bind=" + tlsBind,
 			"-p", "127.0.0.1:6667:6667",
-			"-p", "0.0.0.0:6697:6697",
+			"-p", net.JoinHostPort(tlsBind, "6697") + ":6697",
+			"-p", "127.0.0.1:6698:6698",
 			"-v", "jkp-ergo-data:/ircd",
 			"--mount", mount,
+			"--mount", operMount,
 			"--entrypoint", "/bin/sh",
 			"ghcr.io/ergochat/ergo:stable", "/setup/entrypoint.sh",
 		}

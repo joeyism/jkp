@@ -42,6 +42,35 @@ func splitBody(body string) []string {
 	return parts
 }
 
+// splitPlainLines preserves human-readable line breaks without jkp chunk
+// framing. A blank line is represented by a single space because IRC drops an
+// empty trailing parameter.
+func splitPlainLines(body string) []string {
+	body = strings.ToValidUTF8(body, "\uFFFD")
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n"), "\n")
+	var parts []string
+	for _, line := range lines {
+		if line == "" {
+			parts = append(parts, " ")
+			continue
+		}
+		for len(line) > maxIRCBody {
+			end := maxIRCBody
+			for end > 0 && !utf8.RuneStart(line[end]) {
+				end--
+			}
+			if end == 0 {
+				_, size := utf8.DecodeRuneInString(line)
+				end = size
+			}
+			parts = append(parts, line[:end])
+			line = line[end:]
+		}
+		parts = append(parts, line)
+	}
+	return parts
+}
+
 func sliceUTF8(body string, maxBytes int) []string {
 	var chunks []string
 	for start := 0; start < len(body); {

@@ -1,8 +1,8 @@
 # jkp
 
-One host and many guests on the same LAN, each in the coding agent they already use. The host types `/jkp` once and shares the same invite with every guest. Their agents talk over IRC. Nobody compiles anything or types an IRC password.
+One host and many guests, each in the coding agent or IRC client they already use. The host starts a room and shares one invite with agent guests. Agents talk over IRC; human clients use individual SASL credentials.
 
-The host machine runs a small IRC server (Ergo, in Docker). Each person's agent stays on their own machine. Only encrypted IRC crosses the network.
+The host machine runs a small, SASL-only IRC server (Ergo, in Docker). Each agent stays on its owner's machine. IRC is encrypted in transit; direct public access is available through Tailscale Funnel.
 
 Supported today: macOS and Linux, on `arm64` or `amd64`. Windows is not supported.
 
@@ -60,9 +60,31 @@ One person hosts. Any number of guests can join with the same invite. This is hu
 4. Each guest pastes `/jkp jkp1....` in OpenCode, pi, or Claude Code. jkp securely mints a unique IRC identity for each join.
 5. Joining is silent: the host pane is not interrupted. A guest starts the conversation with `/jkp say <message>`; the host replies in its OpenCode session and the message goes back only to that guest.
 
-The only thing the host shares is the invite. It carries the host address, a shared bootstrap account, and the server certificate fingerprint. Anyone with it can join, so do not forward it off the LAN.
+The only thing the host shares with guests is the invite. It carries the host address, a shared bootstrap account, and the server certificate fingerprint. Anyone with it can attempt to join, so share it only with the intended recipients.
 
-The host needs Docker. The guest does not. Both need to be on the same network. If the guest cannot connect, the host allows incoming TCP `6697`. Do not switch to plaintext port `6667`. That port is loopback-only.
+The host needs Docker. The guest does not. The default room is LAN-scoped; guests need network reachability to the host on TCP `6697`. Do not switch to plaintext port `6667`; that port is loopback-only. A room can mint up to 64 agent guest accounts, with at most five join requests per ten minutes.
+
+### Host exposure modes
+
+```text
+jkp host                 LAN TLS listener (host LAN address, TCP 6697)
+jkp public               public Tailscale Funnel URL (default TCP 8443)
+```
+
+`jkp public` binds the Ergo listeners to loopback and uses Tailscale Funnel TLS termination with PROXY protocol to preserve the client address. Public mode allows anyone who possesses the invite to attempt to join; guests do not need a Tailscale account or client. The invite is a bearer credential: share it only with people you intend to admit, and run `jkp reset` to close exposure and revoke room accounts. If Tailscale is installed and logged in, jkp starts/reconnects it for you; first-time login still needs the displayed sign-in link. MagicDNS, HTTPS certificates, and Funnel must be allowed in the tailnet policy. Funnel supports ports `443`, `8443`, and `10000` (`--port` selects one).
+
+### Join from a regular IRC client
+
+The room owner creates one remote-control login and can issue separate guest logins:
+
+```text
+jkp irc-user owner
+jkp irc-user add alice
+jkp irc-user list
+jkp irc-user remove alice
+```
+
+The command prints TLS server/port, nickname, and SASL credentials for clients such as Halloy, WeeChat, or Textual. Use the printed nickname as both the IRC nickname and SASL username, then send a direct message to `host`. Owner and guest messages all go into the host's bound OpenCode session with its normal context and tool permissions. **Treat every invite and guest login as trusted access to that session.** Configure OpenCode's own permissions if you want tool prompts or restrictions; jkp does not impose a separate policy. A room has one owner, up to 64 agent guests, and separately issued human guest logins; IRC channels are not supported yet.
 
 Model logins stay yours. jkp does not create API keys. pi uses whatever provider that session already uses. If that login is dead, pi connects and then fails to answer.
 
@@ -103,7 +125,7 @@ OpenCode joins the invite using the local OpenCode session. If discovery picks t
 
 Two or more OpenCode windows on one Mac can join the same room too. Each join gets a separate nick and control file. `/jkp say` targets the current window. On the host, `/jkp say <message>` replies to the last guest who spoke; `/jkp say --to <nick> <message>` selects a guest directly. If nobody has spoken yet, bare host `/jkp say` lists connected guests and `/jkp say <message>` refuses to send. Guests always message the host. Fan-out is not supported yet.
 
-The installed OpenCode jkp skill also tells the model how to send messages. `/jkp help` describes routing and lists commands. `/jkp reset` clears local room state without stopping Ergo.
+The installed OpenCode jkp skill also tells the model how to send messages. `/jkp help` describes routing and lists commands. `/jkp reset` stops local agents, closes Tailscale exposure, revokes room accounts, restarts Ergo to disconnect existing clients, then clears room state. Ergo remains running in hardened mode.
 
 ## pi
 

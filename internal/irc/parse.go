@@ -10,6 +10,7 @@ import (
 // ircMessage is one parsed IRC line. Only the fields this product needs are
 // extracted: prefix, command, middle params, and the trailing parameter.
 type ircMessage struct {
+	tags     map[string]string
 	prefix   string
 	command  string
 	params   []string
@@ -24,6 +25,12 @@ type ircMessage struct {
 // consumes and nothing more.
 func parseLine(line string) ircMessage {
 	var msg ircMessage
+	if strings.HasPrefix(line, "@") {
+		if end := strings.IndexByte(line, ' '); end >= 0 {
+			msg.tags = parseTags(line[1:end])
+			line = line[end+1:]
+		}
+	}
 
 	if strings.HasPrefix(line, ":") {
 		sp := strings.IndexByte(line, ' ')
@@ -47,6 +54,48 @@ func parseLine(line string) ircMessage {
 		msg.params = fields[1:]
 	}
 	return msg
+}
+
+func parseTags(raw string) map[string]string {
+	tags := make(map[string]string)
+	for _, item := range strings.Split(raw, ";") {
+		key, value, hasValue := strings.Cut(item, "=")
+		if key == "" {
+			continue
+		}
+		if hasValue {
+			tags[key] = unescapeTag(value)
+		} else {
+			tags[key] = ""
+		}
+	}
+	return tags
+}
+
+func unescapeTag(value string) string {
+	var out strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] != '\\' || i+1 == len(value) {
+			out.WriteByte(value[i])
+			continue
+		}
+		i++
+		switch value[i] {
+		case ':':
+			out.WriteByte(';')
+		case 's':
+			out.WriteByte(' ')
+		case '\\':
+			out.WriteByte('\\')
+		case 'r':
+			out.WriteByte('\r')
+		case 'n':
+			out.WriteByte('\n')
+		default:
+			out.WriteByte(value[i])
+		}
+	}
+	return out.String()
 }
 
 var (

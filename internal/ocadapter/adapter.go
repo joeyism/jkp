@@ -185,7 +185,7 @@ func (a *Adapter) NotifyError(ctx context.Context, notice string) error {
 // inject submits the participant input as one user message and returns the
 // OpenCode message ID it was assigned.
 func (a *Adapter) inject(ctx context.Context, ev jkpclient.Event) (string, error) {
-	body := fmt.Sprintf("%s%s] %s:\n%s\n\n%s", EventMarker, ev.ID, ev.SenderName(), jkpclient.InboundGuidance(), ev.Body)
+	body := fmt.Sprintf("%s%s] %s:\n%s\n\n%s", EventMarker, ev.ID, ev.SenderName(), jkpclient.InboundGuidanceFor(ev.Sender.Account), ev.Body)
 
 	payload := map[string]any{
 		"parts": []map[string]any{{"type": "text", "text": body}},

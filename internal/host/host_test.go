@@ -9,6 +9,7 @@ import (
 
 	"github.com/joey/jkp/internal/host"
 	"github.com/joey/jkp/internal/invite"
+	"github.com/joey/jkp/internal/room"
 )
 
 func TestHostPrintsInviteAndReusesRoom(t *testing.T) {
@@ -76,6 +77,79 @@ func TestHostPrintsInviteAndReusesRoom(t *testing.T) {
 	joinedArgs = strings.Join(agentArgs, " ")
 	if strings.Contains(joinedArgs, "--peer") || !strings.Contains(joinedArgs, "--mint-guests") || !strings.Contains(joinedArgs, "--join-nick join") {
 		t.Fatalf("host agent args should mint guests without a fixed peer: %v", agentArgs)
+	}
+}
+
+func TestHostPublicModeCreatesDNSInviteAndAnnouncesExposure(t *testing.T) {
+	dir := t.TempDir()
+	var tunneled bool
+	var hardened bool
+	var agentStarted bool
+	h := host.New(host.Deps{
+		RoomDir: dir, Exposure: "public", PublicPort: 8443,
+		TailscaleDNS: func() (string, error) { return "node.tail.ts.net", nil },
+		TailscaleFunnel: func(port, local int) error {
+			tunneled = hardened && agentStarted && port == 8443 && local == 6698
+			return nil
+		},
+		EnsureErgoAt: func(bind string) error {
+			if bind != "127.0.0.1" {
+				t.Fatalf("bind = %q", bind)
+			}
+			return nil
+		},
+		HardenErgoAt:    func(bind string) error { hardened = bind == "127.0.0.1"; return nil },
+		Fingerprint:     func() (string, error) { t.Fatal("public mode should use CA certificate"); return "", nil },
+		Register:        func(string, string) error { return nil },
+		StartAgent:      func([]string) (int, error) { agentStarted = true; return 4242, nil },
+		AgentAlive:      func(int) bool { return false },
+		OpenCodeSession: "session",
+	})
+	var out bytes.Buffer
+	if err := h.Run(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !tunneled || !hardened {
+		t.Fatal("Funnel was not configured after hardening")
+	}
+	if !strings.Contains(out.String(), "anyone with this invite can join") {
+		t.Fatalf("missing public warning: %s", out.String())
+	}
+	fields := strings.Fields(out.String())
+	var token string
+	for _, field := range fields {
+		if strings.HasPrefix(field, "jkp1.") {
+			token = field
+			break
+		}
+	}
+	got, err := invite.Decode(token)
+	if err != nil || got.Host != "node.tail.ts.net" || got.Port != 8443 || got.FP != "" {
+		t.Fatalf("invite=%+v err=%v", got, err)
+	}
+}
+
+func TestHostSwitchingFromPublicToLANClosesFunnelFirst(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := room.Create(dir, room.Material{HostPassword: "h", JoinPassword: "j", FP: strings.Repeat("ab", 32), Exposure: "public", PublicHost: "node.tail.ts.net", PublicPort: 8443}); err != nil {
+		t.Fatal(err)
+	}
+	var disabled bool
+	h := host.New(host.Deps{
+		RoomDir:      dir,
+		TailscaleOff: func(mode string, port int) error { disabled = mode == "public" && port == 8443; return nil },
+		LANIP:        func() (string, error) { return "192.168.1.10", nil },
+		EnsureErgo:   func() error { return nil },
+		Fingerprint:  func() (string, error) { return strings.Repeat("cd", 32), nil },
+		Register:     func(string, string) error { return nil },
+		StartAgent:   func([]string) (int, error) { return 1234, nil },
+		AgentAlive:   func(int) bool { return false },
+	})
+	if err := h.Run(&bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if !disabled {
+		t.Fatal("previous public Funnel listener was not disabled")
 	}
 }
 

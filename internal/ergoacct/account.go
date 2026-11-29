@@ -3,6 +3,7 @@
 package ergoacct
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,9 @@ type Registrar struct {
 	Addr     string
 	OperUser string
 	OperPass string
+	UseSASL  bool
+	SASLUser string
+	SASLPass string
 }
 
 // Register creates an account, updates the password of an existing account,
@@ -85,6 +89,40 @@ func (r Registrar) RegisterNew(nick, pass string) error {
 	})
 }
 
+// Erase permanently unregisters a NickServ account through the operator
+// connection. Ergo may require a one-time confirmation code.
+func (r Registrar) Erase(nick string) error {
+	return r.withOperator(func(send func(string), readUntilAny func(...string) string) error {
+		send(fmt.Sprintf("KILL %s :jkp account revoked", nick))
+		send(fmt.Sprintf("NICKSERV ERASE %s", nick))
+		response := readUntilAny("To confirm", "Successfully unregistered account "+nick)
+		if strings.Contains(response, "Successfully unregistered account "+nick) {
+			return nil
+		}
+		code := eraseConfirmCode(response, nick)
+		if code == "" {
+			return fmt.Errorf("ERASE %s failed: %s", nick, strings.TrimSpace(response))
+		}
+		send(fmt.Sprintf("NICKSERV ERASE %s %s", nick, code))
+		response = readUntilAny("Successfully unregistered account " + nick)
+		if !strings.Contains(response, "Successfully unregistered account "+nick) {
+			return fmt.Errorf("ERASE %s confirm failed: %s", nick, strings.TrimSpace(response))
+		}
+		return nil
+	})
+}
+
+// Kill disconnects all active sessions using nick if one is present.
+func (r Registrar) Kill(nick string) error {
+	if nick == "" || strings.ContainsAny(nick, " \r\n,") {
+		return fmt.Errorf("invalid IRC account name")
+	}
+	return r.withOperator(func(send func(string), _ func(...string) string) error {
+		send(fmt.Sprintf("KILL %s :jkp credentials rotated or revoked", nick))
+		return nil
+	})
+}
+
 func (r Registrar) withOperator(operation func(send func(string), readUntilAny func(...string) string) error) error {
 	addr := r.Addr
 	if addr == "" {
@@ -95,7 +133,7 @@ func (r Registrar) withOperator(operation func(send func(string), readUntilAny f
 		operUser = "admin"
 	}
 	if operPass == "" {
-		operPass = "jkp-test-oper-pw"
+		return fmt.Errorf("Ergo operator password is required")
 	}
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
@@ -122,11 +160,41 @@ func (r Registrar) withOperator(operation func(send func(string), readUntilAny f
 		}
 		return all.String()
 	}
+	if r.UseSASL {
+		send("CAP LS 302")
+		if response := readUntilAny(" CAP "); !strings.Contains(response, "sasl") {
+			return fmt.Errorf("Ergo does not advertise SASL: %s", strings.TrimSpace(response))
+		}
+		send("CAP REQ :sasl")
+		if response := readUntilAny(" CAP "); !strings.Contains(response, " ACK ") {
+			return fmt.Errorf("Ergo SASL capability rejected: %s", strings.TrimSpace(response))
+		}
+		send("AUTHENTICATE PLAIN")
+		if response := readUntilAny("AUTHENTICATE +"); !strings.Contains(response, "AUTHENTICATE +") {
+			return fmt.Errorf("Ergo SASL challenge failed: %s", strings.TrimSpace(response))
+		}
+		saslUser := r.SASLUser
+		if saslUser == "" {
+			saslUser = operUser
+		}
+		saslPass := r.SASLPass
+		if saslPass == "" {
+			saslPass = operPass
+		}
+		credential := base64.StdEncoding.EncodeToString([]byte("\x00" + saslUser + "\x00" + saslPass))
+		send("AUTHENTICATE " + credential)
+		if response := readUntilAny(" 903 "); !strings.Contains(response, " 903 ") {
+			return fmt.Errorf("Ergo SASL authentication failed: %s", strings.TrimSpace(response))
+		}
+		send("CAP END")
+	}
 	send("NICK jkpsetup")
 	send("USER jkpsetup 0 * :jkp setup")
-	readUntilAny(" 001 ")
+	if response := readUntilAny(" 001 "); !strings.Contains(response, " 001 ") {
+		return fmt.Errorf("Ergo registration failed: %s", strings.TrimSpace(response))
+	}
 	send("OPER " + operUser + " " + operPass)
-	if response := readUntilAny(" 381 "); !strings.Contains(response, " 381 ") {
+	if response := readUntilAny(" 381 ", " 464 ", " 491 "); !strings.Contains(response, " 381 ") {
 		return fmt.Errorf("Ergo OPER failed: %s", strings.TrimSpace(response))
 	}
 	err = operation(send, readUntilAny)

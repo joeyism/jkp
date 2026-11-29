@@ -2,8 +2,10 @@ package cli_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/joey/jkp/internal/core"
 	"github.com/joey/jkp/internal/invite"
 	"github.com/joey/jkp/internal/protocol"
+	"github.com/joey/jkp/internal/room"
 )
 
 type syncClock struct{}
@@ -176,11 +179,15 @@ func TestAgentRejectsTLSWithoutFingerprint(t *testing.T) {
 
 func TestAgentHostRoleAllowsNoPeer(t *testing.T) {
 	c, _, _ := newCLI(t)
+	operFile := filepath.Join(t.TempDir(), "oper.key")
+	if err := os.WriteFile(operFile, []byte("test-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	err := c.Run([]string{
 		"agent", "--name", "host", "--harness", "opencode", "--oc-session", "session", "--oc-url", "http://127.0.0.1:1",
 		"--irc-password", "pw", "--irc-host", "127.0.0.1", "--irc-port", "1",
 		"--control-role", "host", "--control-file", filepath.Join(t.TempDir(), "host.json"), "--control-session", "session",
-		"--mint-guests", "--join-nick", "join",
+		"--mint-guests", "--join-nick", "join", "--oper-pass-file", operFile,
 	})
 	if err == nil || strings.Contains(err.Error(), "usage error") || strings.Contains(err.Error(), "--peer") {
 		t.Fatalf("host agent should accept no fixed peer before IRC connection; err=%v", err)
@@ -224,6 +231,49 @@ func TestAgentMintGuestsRequiresJoinNick(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--join-nick") {
 		t.Fatalf("guest minting without join nick error = %v", err)
+	}
+}
+
+func TestAgentMintGuestsRequiresOperatorSecretFile(t *testing.T) {
+	c, _, _ := newCLI(t)
+	err := c.Run([]string{
+		"agent", "--name", "host", "--harness", "opencode", "--oc-session", "session",
+		"--irc-password", "pw", "--control-role", "host", "--control-file", filepath.Join(t.TempDir(), "host.json"), "--control-session", "session",
+		"--mint-guests", "--join-nick", "join",
+	})
+	if err == nil || !strings.Contains(err.Error(), "oper-pass-file") {
+		t.Fatalf("guest minting should require secret file, err=%v", err)
+	}
+}
+
+func TestIRCUserOwnerPrintsStandardClientSettings(t *testing.T) {
+	c, out, _ := newCLI(t)
+	dir := t.TempDir()
+	c.RoomDir = func() (string, error) { return dir, nil }
+	if _, err := room.Create(dir, room.Material{HostPassword: "host", JoinPassword: "join", FP: "", Exposure: "public", PublicHost: "node.tail.ts.net", PublicPort: 8443}); err != nil {
+		t.Fatal(err)
+	}
+	registered := ""
+	c.RegisterIRCUser = func(nick, password string) error {
+		registered = nick
+		if password == "" {
+			t.Fatal("empty password")
+		}
+		return nil
+	}
+	c.EraseIRCUser = func(string) error { return nil }
+	if err := c.Run([]string{"irc-user", "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if registered != "owner" || !strings.Contains(out.String(), "Server: node.tail.ts.net\nPort: 8443\nTLS: on") || !strings.Contains(out.String(), "SASL username: owner") {
+		t.Fatalf("registered=%q output=%s", registered, out.String())
+	}
+}
+
+func TestIRCUserAddRejectsInvalidName(t *testing.T) {
+	c, _, _ := newCLI(t)
+	if err := c.Run([]string{"irc-user", "add", "Alice!"}); err == nil || !strings.Contains(err.Error(), "usage error") {
+		t.Fatalf("invalid IRC username error = %v", err)
 	}
 }
 
@@ -307,6 +357,39 @@ func TestNoArgumentsShowsHelp(t *testing.T) {
 	}
 }
 
+func TestTopLevelPublicAliasRoutesToHostFlags(t *testing.T) {
+	c, _, _ := newCLI(t)
+	var got []string
+	c.HostCommand = func(args []string) error { got = append([]string(nil), args...); return nil }
+	if err := c.Run([]string{"public", "--port", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"--public", "--port", "443"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("host args=%v, want %v", got, want)
+	}
+}
+
+func TestTopLevelPublicFlagAliasRoutesToHost(t *testing.T) {
+	c, _, _ := newCLI(t)
+	var got []string
+	c.HostCommand = func(args []string) error { got = append([]string(nil), args...); return nil }
+	if err := c.Run([]string{"--public"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"--public"}) {
+		t.Fatalf("host args=%v", got)
+	}
+}
+
+func TestHostRejectsRemovedPrivateTailscaleMode(t *testing.T) {
+	c, _, _ := newCLI(t)
+	err := c.Run([]string{"host", "--tailscale"})
+	if err == nil || !strings.Contains(err.Error(), "usage error") {
+		t.Fatalf("--tailscale error=%v", err)
+	}
+}
+
 func TestResetRemovesRoomAndAgentState(t *testing.T) {
 	c, _, _ := newCLI(t)
 	dir := t.TempDir()
@@ -322,6 +405,44 @@ func TestResetRemovesRoomAndAgentState(t *testing.T) {
 	for _, name := range []string{"room.json", control.HostFileName, control.GuestFileName, control.LegacyFileName} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Errorf("%s remains after reset: %v", name, err)
+		}
+	}
+}
+
+func TestResetClosesPublicExposureAndRevokesRoomAccounts(t *testing.T) {
+	c, _, _ := newCLI(t)
+	dir := t.TempDir()
+	c.RoomDir = func() (string, error) { return dir, nil }
+	if _, err := room.Create(dir, room.Material{HostPassword: "h", JoinPassword: "j", FP: "", Exposure: "public", PublicHost: "node.tail.ts.net", PublicPort: 8443}); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.AddMintedGuest(dir, "g12345678"); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.SetOwnerEnabled(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.AddIRCUser(dir, "u_alice"); err != nil {
+		t.Fatal(err)
+	}
+	var stopped string
+	c.OffTailscale = func(mode string, port int) error { stopped = fmt.Sprintf("%s:%d", mode, port); return nil }
+	restarted := false
+	c.RestartErgo = func() error { restarted = true; return nil }
+	var erased []string
+	c.EraseIRCUser = func(account string) error { erased = append(erased, account); return nil }
+	if err := c.Run([]string{"reset"}); err != nil {
+		t.Fatal(err)
+	}
+	if stopped != "public:8443" {
+		t.Fatalf("stopped listener=%q", stopped)
+	}
+	if !restarted {
+		t.Fatal("reset did not restart Ergo to disconnect existing sessions")
+	}
+	for _, name := range []string{"host", "join", "g12345678", "u_alice", "owner"} {
+		if !slices.Contains(erased, name) {
+			t.Errorf("reset did not erase %q: %v", name, erased)
 		}
 	}
 }

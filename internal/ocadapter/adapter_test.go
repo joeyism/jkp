@@ -388,12 +388,78 @@ func TestHandleWaitsPastToolCallPreambleUntilFinalAssistantTurn(t *testing.T) {
 	})
 	ev := jkpclient.Event{ID: "evt-final", Kind: "dm", Body: "question"}
 	ev.Sender.Nick = "alice"
+	ev.Sender.Account = "u_alice"
 	got, err := a.Handle(context.Background(), ev)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != "The completed answer." {
 		t.Fatalf("Handle returned %q, want completed assistant answer", got)
+	}
+}
+
+func TestGuestMessageUsesBoundSessionAndNormalTools(t *testing.T) {
+	var promptPath string
+	var promptAgent string
+	var promptTools map[string]bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompt_async"):
+			promptPath = r.URL.Path
+			var body struct {
+				Agent string          `json:"agent"`
+				Tools map[string]bool `json:"tools"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode prompt: %v", err)
+			}
+			promptAgent, promptTools = body.Agent, body.Tools
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/message"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"info": map[string]any{"id": "user-guest", "role": "user"}, "parts": []map[string]string{{"type": "text", "text": "[JKP-MSG:evt-guest] u_alice: review"}}},
+				{"info": map[string]any{"id": "assistant-guest", "role": "assistant", "parentID": "user-guest", "finish": "stop"}, "parts": []map[string]string{{"type": "text", "text": "review complete"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := ocadapter.New(ocadapter.Config{OpenCodeURL: server.URL, Username: "opencode", Password: "s3cret", SessionID: "ses_bound", EndpointID: "host", PollInterval: time.Millisecond, ReplyTimeout: time.Second})
+	ev := jkpclient.Event{ID: "evt-guest", Kind: "dm", Body: "review"}
+	ev.Sender.Nick, ev.Sender.Account = "u_alice", "u_alice"
+	got, err := a.Handle(context.Background(), ev)
+	if err != nil || got != "review complete" {
+		t.Fatalf("reply=%q err=%v", got, err)
+	}
+	if promptPath != "/session/ses_bound/prompt_async" || promptAgent != "" || promptTools != nil {
+		t.Fatalf("guest prompt path=%q agent=%q tools=%v", promptPath, promptAgent, promptTools)
+	}
+}
+
+func TestOwnerMessageUsesBoundSessionDirectly(t *testing.T) {
+	var promptPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompt_async"):
+			promptPath = r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/message"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"info": map[string]any{"id": "user-owner", "role": "user"}, "parts": []map[string]string{{"type": "text", "text": "[JKP-MSG:evt-owner] owner: hi"}}},
+				{"info": map[string]any{"id": "assistant-owner", "role": "assistant", "parentID": "user-owner", "finish": "stop"}, "parts": []map[string]string{{"type": "text", "text": "owner reply"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := ocadapter.New(ocadapter.Config{OpenCodeURL: server.URL, Username: "opencode", Password: "s3cret", SessionID: "ses_owner", EndpointID: "host", PollInterval: time.Millisecond, ReplyTimeout: time.Second})
+	ev := jkpclient.Event{ID: "evt-owner", Kind: "dm", Body: "hi"}
+	ev.Sender.Nick, ev.Sender.Account = "owner", "owner"
+	got, err := a.Handle(context.Background(), ev)
+	if err != nil || got != "owner reply" || promptPath != "/session/ses_owner/prompt_async" {
+		t.Fatalf("reply=%q path=%q err=%v", got, promptPath, err)
 	}
 }
 

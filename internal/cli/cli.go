@@ -35,6 +35,7 @@ import (
 	"github.com/joey/jkp/internal/protocol"
 	"github.com/joey/jkp/internal/room"
 	"github.com/joey/jkp/internal/runner"
+	tailscaleclient "github.com/joey/jkp/internal/tailscale"
 )
 
 // ErrUsage signals a command-line usage problem.
@@ -51,8 +52,14 @@ type CLI struct {
 	out    io.Writer
 	errOut io.Writer
 	// Env lets tests stub environment lookups.
-	Env     func(string) string
-	RoomDir func() (string, error)
+	Env             func(string) string
+	RoomDir         func() (string, error)
+	RegisterIRCUser func(nick, password string) error
+	EraseIRCUser    func(nick string) error
+	OffTailscale    func(mode string, port int) error
+	RestartErgo     func() error
+	// HostCommand may replace host startup for command-routing tests.
+	HostCommand func(args []string) error
 }
 
 // New returns a CLI writing to out and errOut.
@@ -72,7 +79,11 @@ func (c *CLI) Run(args []string) error {
 	case "agent":
 		err = c.agent(args[1:])
 	case "host":
-		err = c.host(args[1:])
+		err = c.runHost(args[1:])
+	case "public", "--public":
+		err = c.runHost(append([]string{"--public"}, args[1:]...))
+	case "irc-user":
+		err = c.ircUser(args[1:])
 	case "join":
 		err = c.join(args[1:])
 	case "say":
@@ -94,14 +105,23 @@ func (c *CLI) Run(args []string) error {
 	return err
 }
 
+func (c *CLI) runHost(args []string) error {
+	if c.HostCommand != nil {
+		return c.HostCommand(args)
+	}
+	return c.host(args)
+}
+
 func (c *CLI) help() error {
 	fmt.Fprintln(c.out, "jkp commands:")
 	fmt.Fprintln(c.out, "  jkp host [--oc-session ID]             start a room (OpenCode, Docker)")
+	fmt.Fprintln(c.out, "  jkp public [--port 8443]               share publicly via Tailscale Funnel")
+	fmt.Fprintln(c.out, "  jkp irc-user owner|add|list|remove     manage human IRC logins")
 	fmt.Fprintln(c.out, "  jkp join --invite <token> --harness opencode|pi|claude [--oc-session ID]")
 	fmt.Fprintln(c.out, "  jkp say [--session ID] [--to <nick>] -- <text>  send a message")
 	fmt.Fprintln(c.out, "  jkp say [--session ID]                 list guests and last speaker (host)")
 	fmt.Fprintln(c.out, "  jkp log [--session ID] [--lines N]     show recent traffic for this pane")
-	fmt.Fprintln(c.out, "  jkp reset                             clear local room state (keeps Ergo running)")
+	fmt.Fprintln(c.out, "  jkp reset                             revoke room accounts, close exposure, clear state")
 	fmt.Fprintln(c.out, "  jkp version")
 	fmt.Fprintln(c.out, "")
 	fmt.Fprintln(c.out, "How rooms work:")
@@ -133,6 +153,7 @@ func (c *CLI) agent(args []string) error {
 	ircHost := fs.String("irc-host", "127.0.0.1", "IRC server host")
 	ircPort := fs.Int("irc-port", 6667, "IRC server port")
 	ircTLS := fs.Bool("irc-tls", false, "use TLS for IRC")
+	ircNickIsAccount := fs.Bool("irc-nick-is-account", false, "assume nick equals SASL account only for jkp Ergo")
 	ircFP := fs.String("irc-fingerprint", "", "hex SHA-256 of server leaf cert (required with --irc-tls)")
 	ircPass := fs.String("irc-password", "", "IRC SASL password")
 	announceTo := fs.String("announce-to", "", "send a one-time DM to this peer after connect")
@@ -144,9 +165,12 @@ func (c *CLI) agent(args []string) error {
 	controlLog := fs.String("control-log", "", "log file path recorded for jkp log")
 	mintGuests := fs.Bool("mint-guests", false, "accept shared-invite guest joins (host only)")
 	joinNick := fs.String("join-nick", "join", "shared bootstrap nick for guest joins")
+	agentRoomDir := fs.String("room-dir", "", "local room state directory")
 	operAddr := fs.String("oper-addr", "127.0.0.1:6667", "local Ergo operator address for guest account minting")
 	operUser := fs.String("oper-user", "admin", "local Ergo operator username")
-	operPass := fs.String("oper-pass", "jkp-test-oper-pw", "local Ergo operator password")
+	operPass := fs.String("oper-pass", "", "local Ergo operator password (prefer --oper-pass-file)")
+	operPassFile := fs.String("oper-pass-file", "", "file containing the local Ergo operator password")
+	operSASLUser := fs.String("oper-sasl-user", "jkpsetup", "SASL account used to administer Ergo")
 	ocReplyTimeout := fs.Duration("oc-reply-timeout", 5*time.Minute, "OpenCode reply wait timeout")
 
 	// OpenCode
@@ -177,14 +201,17 @@ func (c *CLI) agent(args []string) error {
 	if *ircPass == "" {
 		return fmt.Errorf("%w: --irc-password is required", ErrUsage)
 	}
-	if *ircTLS && strings.TrimSpace(*ircFP) == "" {
-		return fmt.Errorf("%w: --irc-tls requires --irc-fingerprint", ErrUsage)
+	if *ircTLS && strings.TrimSpace(*ircFP) == "" && net.ParseIP(*ircHost) != nil {
+		return fmt.Errorf("%w: --irc-tls requires --irc-fingerprint for IP hosts", ErrUsage)
 	}
 	if err := validateAgentControlFlags(*peer, *controlFile, *controlSession, *controlRole, *mintGuests, *joinNick); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
 	if *mintGuests && *harness != "opencode" {
 		return fmt.Errorf("%w: --mint-guests requires --harness opencode", ErrUsage)
+	}
+	if *mintGuests && *operPassFile == "" {
+		return fmt.Errorf("%w: --mint-guests requires --oper-pass-file", ErrUsage)
 	}
 
 	var h runner.Harness
@@ -240,21 +267,22 @@ func (c *CLI) agent(args []string) error {
 	defer stop()
 
 	config := runner.Config{
-		EndpointID:     *name,
-		Harness:        *harness,
-		IRCHost:        *ircHost,
-		IRCPort:        *ircPort,
-		IRCTLS:         *ircTLS,
-		IRCCertFP:      *ircFP,
-		IRCPassword:    *ircPass,
-		Log:            c.out,
-		AnnounceTo:     *announceTo,
-		AnnounceBody:   *announceBody,
-		Peer:           *peer,
-		ControlFile:    *controlFile,
-		ControlRole:    *controlRole,
-		ControlSession: *controlSession,
-		ControlLogFile: *controlLog,
+		EndpointID:                    *name,
+		Harness:                       *harness,
+		IRCHost:                       *ircHost,
+		IRCPort:                       *ircPort,
+		IRCTLS:                        *ircTLS,
+		IRCNickIsAuthenticatedAccount: *ircNickIsAccount,
+		IRCCertFP:                     *ircFP,
+		IRCPassword:                   *ircPass,
+		Log:                           c.out,
+		AnnounceTo:                    *announceTo,
+		AnnounceBody:                  *announceBody,
+		Peer:                          *peer,
+		ControlFile:                   *controlFile,
+		ControlRole:                   *controlRole,
+		ControlSession:                *controlSession,
+		ControlLogFile:                *controlLog,
 		ControlOpenCodeURL: func() string {
 			if *harness == "opencode" {
 				return *ocURL
@@ -263,11 +291,33 @@ func (c *CLI) agent(args []string) error {
 		}(),
 	}
 	if *mintGuests {
-		registrar := ergoacct.Registrar{Addr: *operAddr, OperUser: *operUser, OperPass: *operPass}
+		pass := *operPass
+		if *operPassFile != "" {
+			data, err := os.ReadFile(*operPassFile)
+			if err != nil {
+				return fmt.Errorf("read Ergo operator secret: %w", err)
+			}
+			pass = strings.TrimSpace(string(data))
+		}
+		if pass == "" {
+			return fmt.Errorf("%w: Ergo operator secret is empty", ErrUsage)
+		}
+		registrar := ergoacct.Registrar{Addr: *operAddr, OperUser: *operUser, OperPass: pass, UseSASL: true, SASLUser: *operSASLUser}
 		minter := ergoacct.Minter{Register: registrar.RegisterNew}
 		config.MintGuests = true
 		config.JoinNick = *joinNick
 		config.MintGuest = minter.Mint
+		dir := *agentRoomDir
+		if dir == "" {
+			resolvedDir, err := c.RoomDir()
+			if err != nil {
+				return err
+			}
+			dir = resolvedDir
+		}
+		config.AllowedAccount = func(account string) bool { return room.AllowedAccount(dir, account) }
+		config.TrackGuest = func(nick string) error { return room.AddMintedGuest(dir, nick) }
+		config.CanMintGuest = func() bool { return room.GuestCapacityAvailable(dir) }
 	}
 	return runner.Run(ctx, config, h)
 }
@@ -300,21 +350,49 @@ func validateAgentControlFlags(peer, path, sessionID, role string, mintGuests bo
 // host runs `jkp host`: start Ergo, register accounts, bind the OpenCode
 // session, spawn the agent, and print a pasteable invite. Safe to call twice.
 func (c *CLI) host(args []string) error {
+	filtered, publicPositional := normalizeHostArgs(args)
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(c.errOut)
 	lanIP := fs.String("lan-ip", "", "override detected LAN IP")
+	publicMode := fs.Bool("public", false, "expose the room to the internet via Tailscale Funnel")
+	publicPort := fs.Int("port", 8443, "Tailscale Funnel port (443, 8443, or 10000)")
 	roomDir := fs.String("room-dir", "", "override room directory")
 	ocSession := fs.String("oc-session", "", "OpenCode session to bind (defaults to current/newest unbound)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(filtered); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%w: unknown host argument %q", ErrUsage, fs.Arg(0))
+	}
+	if (publicPositional || *publicMode) && *lanIP != "" {
+		return fmt.Errorf("%w: --public cannot be combined with --lan-ip", ErrUsage)
+	}
+	if *publicMode && *publicPort != 443 && *publicPort != 8443 && *publicPort != 10000 {
+		return fmt.Errorf("%w: --public --port must be 443, 8443, or 10000", ErrUsage)
+	}
+	mode := "lan"
+	if publicPositional || *publicMode {
+		mode = "public"
+	}
 
-	deps, err := host.RealDeps(*roomDir, *lanIP, *ocSession)
+	deps, err := host.RealDeps(*roomDir, *lanIP, *ocSession, host.ExposureOptions{Mode: mode, Port: *publicPort})
 	if err != nil {
 		return err
 	}
 	h := host.New(deps)
 	return h.Run(c.out)
+}
+
+func normalizeHostArgs(args []string) (filtered []string, public bool) {
+	filtered = make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == "public" {
+			public = true
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	return filtered, public
 }
 
 func (c *CLI) version() error {
@@ -532,12 +610,60 @@ func (c *CLI) reset(args []string) error {
 	if err != nil {
 		return fmt.Errorf("jkp room directory: %w", err)
 	}
+	state, stateErr := room.Load(dir)
+	if stateErr == nil {
+		if state.Exposure == "public" || state.Exposure == "tailscale" {
+			off := c.OffTailscale
+			if off == nil {
+				off = (&tailscaleclient.Client{}).Off
+			}
+			if err := off(state.Exposure, state.PublicPort); err != nil {
+				return fmt.Errorf("stop Tailscale exposure before reset: %w", err)
+			}
+		}
+	}
 	extra := []int{}
-	if r, err := room.Load(dir); err == nil && r.AgentPID > 0 {
-		extra = append(extra, r.AgentPID)
+	if stateErr == nil && state.AgentPID > 0 {
+		extra = append(extra, state.AgentPID)
 	}
 	if err := control.KillAgents(dir, extra...); err != nil {
 		return err
+	}
+	if stateErr == nil && state.HostNick != "" && state.JoinNick != "" {
+		if erase := c.EraseIRCUser; erase != nil {
+			accounts := append([]string{"host", "join"}, state.MintedGuests...)
+			accounts = append(accounts, state.IRCUsers...)
+			if state.OwnerEnabled {
+				accounts = append(accounts, "owner")
+			}
+			for _, account := range accounts {
+				if err := erase(account); err != nil {
+					return fmt.Errorf("revoke IRC account %s: %w", account, err)
+				}
+			}
+		} else {
+			registrar, regErr := operatorRegistrar(dir, false)
+			if regErr != nil {
+				return regErr
+			}
+			accounts := append([]string{"host", "join"}, state.MintedGuests...)
+			accounts = append(accounts, state.IRCUsers...)
+			if state.OwnerEnabled {
+				accounts = append(accounts, "owner")
+			}
+			for _, account := range accounts {
+				if err := registrar.Erase(account); err != nil {
+					return fmt.Errorf("revoke IRC account %s: %w", account, err)
+				}
+			}
+		}
+		restart := c.RestartErgo
+		if restart == nil {
+			restart = host.RestartErgoContainer
+		}
+		if err := restart(); err != nil {
+			return err
+		}
 	}
 	if err := removeRoomFiles(dir); err != nil {
 		return err
@@ -635,7 +761,7 @@ func (c *CLI) join(args []string) error {
 		}
 	}
 	addr := net.JoinHostPort(inv.Host, fmt.Sprint(inv.Port))
-	if err := irc.DialTLSPinned(addr, inv.FP); err != nil {
+	if err := irc.DialTLS(addr, inv.Host, inv.FP); err != nil {
 		return fmt.Errorf("cannot reach %s over TLS: %w\nOn the host Mac, allow incoming TCP %d, then paste the invite again.", addr, err, inv.Port)
 	}
 	nick, password, err := joinclient.RequestGrant(context.Background(), func(cfg irc.RealConfig) joinclient.Client {
@@ -711,7 +837,11 @@ func resolveClaudeJoinSession(forkFrom, nick string) (controlSession, resolvedFo
 
 func joinClaudeAgentArgs(inv invite.Invite, nick, password string, cfg claudeJoinConfig) []string {
 	args := []string{"agent", "--name", nick, "--harness", "claude", "--claude-state-file", cfg.StateFile,
-		"--irc-host", inv.Host, "--irc-port", fmt.Sprint(inv.Port), "--irc-tls", "--irc-fingerprint", inv.FP, "--irc-password", password}
+		"--irc-host", inv.Host, "--irc-port", fmt.Sprint(inv.Port), "--irc-tls", "--irc-nick-is-account"}
+	if inv.FP != "" {
+		args = append(args, "--irc-fingerprint", inv.FP)
+	}
+	args = append(args, "--irc-password", password)
 	for _, option := range []struct{ flag, value string }{
 		{"--claude-bin", cfg.Bin}, {"--claude-fork-from", cfg.ForkFrom},
 		{"--claude-dir", cfg.Dir}, {"--claude-model", cfg.Model},
@@ -748,13 +878,17 @@ func joinAgentArgs(inv invite.Invite, nick, password, harness, piSession, ocURL,
 	} else {
 		args = append(args, "--oc-url", ocURL, "--oc-session", ocSession, "--oc-password", ocPassword)
 	}
-	return append(args,
+	args = append(args,
 		"--irc-host", inv.Host,
 		"--irc-port", fmt.Sprint(inv.Port),
 		"--irc-tls",
-		"--irc-fingerprint", inv.FP,
-		"--irc-password", password,
+		"--irc-nick-is-account",
 	)
+	if inv.FP != "" {
+		args = append(args, "--irc-fingerprint", inv.FP)
+	}
+	args = append(args, "--irc-password", password)
+	return args
 }
 
 func controlAgentArgs(roomDir, role, nick, peer, sessionID string) ([]string, error) {

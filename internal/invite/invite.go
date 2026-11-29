@@ -5,8 +5,10 @@ package invite
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -62,8 +64,43 @@ func Decode(tok string) (Invite, error) {
 }
 
 func (in Invite) validate() error {
-	if in.Host == "" || in.Port == 0 || in.JoinNick == "" || in.JoinPassword == "" || in.Peer == "" || len(in.FP) != 64 {
+	if in.Host == "" || in.Port < 1 || in.Port > 65535 || in.JoinNick == "" || in.JoinPassword == "" || in.Peer == "" {
 		return fmt.Errorf("incomplete invite")
 	}
+	if !validHost(in.Host) {
+		return fmt.Errorf("invalid invite host")
+	}
+	if in.FP == "" {
+		if net.ParseIP(in.Host) != nil {
+			return fmt.Errorf("IP host requires a 64-char certificate fingerprint")
+		}
+		return nil
+	}
+	if len(in.FP) != 64 {
+		return fmt.Errorf("certificate fingerprint must be 64 hexadecimal characters")
+	}
+	if _, err := hex.DecodeString(in.FP); err != nil {
+		return fmt.Errorf("certificate fingerprint must be hexadecimal")
+	}
 	return nil
+}
+
+func validHost(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if len(host) == 0 || len(host) > 253 || strings.TrimSpace(host) != host {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }

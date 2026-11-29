@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,9 @@ type RealConfig struct {
 	// a self-signed test server. Required for TLS. Empty means "verify with
 	// the system roots", which rejects self-signed servers.
 	CertFP string
+	// NickIsAuthenticatedAccount is safe only when the server requires SASL
+	// and enforces nick-reservation.force-nick-equals-account.
+	NickIsAuthenticatedAccount bool
 	// TLSConfig customises TLS verification. When nil and CertFP is empty,
 	// the system root pool is used. When CertFP is set, CertFP takes priority.
 	TLSConfig *tls.Config
@@ -153,6 +157,12 @@ func (c *RealClient) defaultDial() (net.Conn, error) {
 			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
 	}
+	tlsCfg = tlsCfg.Clone()
+	if tlsCfg.ServerName == "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			tlsCfg.ServerName = host
+		}
+	}
 	tc := tls.Client(conn, tlsCfg)
 	if err := tc.Handshake(); err != nil {
 		_ = conn.Close()
@@ -185,11 +195,30 @@ func pinnedConfig(fp []byte) *tls.Config {
 // and an error containing "fingerprint" on mismatch. Used by jkp join to
 // verify reachability before spawning the agent.
 func DialTLSPinned(addr, fpHex string) error {
-	fp, err := hex.DecodeString(fpHex)
-	if err != nil || len(fp) != sha256.Size {
-		return fmt.Errorf("certificate fingerprint: want 32 bytes")
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
 	}
-	conn, err := tls.Dial("tcp", addr, pinnedConfig(fp))
+	return DialTLS(addr, host, fpHex)
+}
+
+// DialTLS connects to an IRC TLS endpoint using a leaf pin when fpHex is set,
+// or normal system-root and hostname verification when it is empty.
+func DialTLS(addr, serverName, fpHex string) error {
+	var cfg *tls.Config
+	if fpHex != "" {
+		fp, err := hex.DecodeString(fpHex)
+		if err != nil || len(fp) != sha256.Size {
+			return fmt.Errorf("certificate fingerprint: want 32 bytes")
+		}
+		cfg = pinnedConfig(fp)
+	} else {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	if _, err := netip.ParseAddr(serverName); err != nil {
+		cfg.ServerName = serverName
+	}
+	conn, err := tls.Dial("tcp", addr, cfg)
 	if err != nil {
 		return err
 	}
@@ -222,10 +251,18 @@ func (c *RealClient) handshake(rd *bufio.Reader) error {
 	}
 	// CAP LS may span multiple lines. Read until we see the line that lists
 	// sasl, which is the last one.
-	if _, err := readUntilContains(rd, "CAP", "sasl"); err != nil {
+	capLS, err := readUntilContains(rd, "CAP", "sasl")
+	if err != nil {
 		return err
 	}
-	if err := send("CAP REQ :sasl"); err != nil {
+	capReq := "CAP REQ :sasl"
+	if strings.Contains(capLS, "account-tag") {
+		capReq += " account-tag"
+		if strings.Contains(capLS, "message-tags") {
+			capReq += " message-tags"
+		}
+	}
+	if err := send(capReq); err != nil {
 		return err
 	}
 	if _, err := readUntilContains(rd, "CAP", "ACK"); err != nil {
@@ -334,7 +371,12 @@ func (c *RealClient) Send(msg protocol.OutboundMessage) error {
 	if msg.HumanInitiated {
 		body = humanSayPrefix + body
 	}
-	for _, part := range splitBody(body) {
+	parts := splitBody(body)
+	if msg.PlainLines {
+		body = msg.Body
+		parts = splitPlainLines(body)
+	}
+	for _, part := range parts {
 		line := "PRIVMSG " + msg.Target + " :" + part
 		if _, err := c.writer.WriteString(line + "\r\n"); err != nil {
 			return err
@@ -463,6 +505,10 @@ func (c *RealClient) eventFrom(msg ircMessage) *protocol.InboundEvent {
 	}
 	target := msg.params[0]
 	sender := identityFromPrefix(msg.prefix)
+	sender.Account = msg.tags["account"]
+	if sender.Account == "" && c.cfg.NickIsAuthenticatedAccount {
+		sender.Account = sender.Nick
+	}
 	if sender.Nick == c.cfg.Nick {
 		return nil // never process our own output
 	}
@@ -488,6 +534,9 @@ func (c *RealClient) eventFrom(msg ircMessage) *protocol.InboundEvent {
 		Body:           body,
 		SentAt:         nowUnix(),
 		HumanInitiated: humanInitiated,
+	}
+	if protocol.IsHumanAccount(sender.Account) {
+		ev.HumanInitiated = true
 	}
 	if strings.HasPrefix(target, "#") {
 		ev.Kind = protocol.KindRoom
