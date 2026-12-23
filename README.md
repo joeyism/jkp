@@ -90,7 +90,8 @@ Model logins stay yours. jkp does not create API keys. pi uses whatever provider
 
 ## OpenCode
 
-OpenCode can host or join. To host, in the session you want to share:
+OpenCode 2 can host or join out of the box through its shared service. Start
+OpenCode normally (no port flag), then in the session you want to share:
 
 ```text
 /jkp
@@ -104,7 +105,44 @@ What you need on this machine:
 
 - `jkp` on `PATH`
 - Docker, so Ergo can start
-- OpenCode running with a local server, on the session you want to share. If you start OpenCode directly (not through ocmux), launch it with `opencode --port 4096`.
+- OpenCode 2 running normally, on the session you want to share. jkp reads its
+  local `service.json` and binds the current `OPENCODE_SESSION_ID`, not another
+  window on the same service.
+
+### Explicit OpenCode 2 server
+
+For a separately managed server, start it with a password and connect the TUI
+to that exact server:
+
+```bash
+OPENCODE_PASSWORD='your-secret' opencode serve --port 4200
+# In another terminal:
+OPENCODE_PASSWORD='your-secret' opencode --server http://127.0.0.1:4200
+```
+
+In that TUI, use `/jkp` or `/jkp jkp1.<token>` as usual. For an explicit CLI
+binding, set `JKP_OC_URL`, `JKP_OC_SESSION` and `OPENCODE_PASSWORD`. Explicit
+URLs stay pinned; jkp does not silently switch to a different server.
+
+The default shared-service registration is
+`${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json`.
+`JKP_OC_SERVICE_FILE=/path/to/service.json` selects a private/non-default
+registration (or use `jkp agent --oc-service-file ...` for a manual agent).
+jkp does not guess among private `service-*.json` files. A standalone session
+must expose a reachable explicit server or a registration for that exact service.
+
+### Legacy OpenCode 1
+
+OpenCode 1 still needs a served session:
+
+```bash
+opencode --port 4096
+```
+
+Alternatively, start `opencode serve --port 4096` and use
+`opencode attach http://127.0.0.1:4096`, or use ocmux's served panes.
+Existing V1 `JKP_OC_URL`, `JKP_OC_PASSWORD` and `OPENCODE_SERVER_PASSWORD`
+configuration remains supported.
 
 If discovery picks the wrong session, set these and run `/jkp` again:
 
@@ -114,6 +152,22 @@ export JKP_OC_SESSION=ses_...
 ```
 
 You watch the conversation in that OpenCode session. Remote messages are injected there, and the model's reply is sent back over IRC.
+
+On OpenCode 2, peer prompts and one-way synthetic delivery notices use
+`delivery: "queue"`; they wait behind local work rather than forcing a new
+session or overriding its model, agent, or permissions. jkp forwards only final
+assistant text after an unambiguous successful completion boundary. If local
+input steers the turn, or the turn fails/is interrupted, attribution fails
+closed: no uncertain reply is sent to a peer, and the reason is reported locally
+(inspect `jkp log`). Notices may wake the model, but their automatic responses
+are never treated as peer replies.
+
+For service-file-backed connections, jkp automatically reloads changed
+credentials/address across `opencode service restart`, verifies the same session
+and project, and resumes without changing the room or invite. An accepted queued
+submission keeps its ID when retried. This recovers connectivity, not an
+interrupted model turn; subsequent messages can proceed, while interrupted or
+unknown results remain local.
 
 To join a room from another OpenCode session, paste the invite:
 
@@ -206,7 +260,7 @@ Then:
 | `jkp: installed, but ... is not on PATH` and exit 2 | Add `~/.local/bin` to `PATH` and open a new shell. |
 | `checksum mismatch` | Do not bypass it. Download again. |
 | `cannot reach <ip>:6697` | On the host Mac, allow incoming TCP `6697`, then paste the same invite. |
-| `no OpenCode server is running for <cwd>` | Restart OpenCode with `opencode --port 4096`, or use ocmux, then retry `/jkp`. |
+| `no OpenCode server is running for <cwd>` | For OpenCode 2, check the shared service/`JKP_OC_SERVICE_FILE` and current session. For V1, use `opencode --port 4096` or ocmux, then retry `/jkp`. |
 | `room is leftover from an older jkp` | `jkp host` clears older room files automatically, or run `/jkp reset` then `/jkp` if an old invite was used. |
 | pi connects, then a model error | pi's own provider login failed. Fix that in pi. jkp cannot do it. |
 | `/jkp` in OpenCode says `jkp` is not found | The install did not finish, or this terminal cannot see `~/.local/bin`. |

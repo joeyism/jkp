@@ -1,13 +1,96 @@
 package host
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestProbeIRCLoopback(t *testing.T) {
+	for _, mode := range []string{"eof", "silent", "multiline"} {
+		t.Run(mode, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := listener.Accept()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				if mode == "eof" {
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				rd := bufio.NewReader(conn)
+				line, err := rd.ReadString('\n')
+				if err != nil || line != "CAP LS 302\r\n" {
+					t.Errorf("probe request = %q, %v", line, err)
+					return
+				}
+				if mode == "silent" {
+					_, _ = io.Copy(io.Discard, rd)
+					return
+				}
+				_, err = io.WriteString(conn, ":ergo.test CAP * LS * :account-tag\r\n:ergo.test CAP * LS :multi-prefix sasl=PLAIN,EXTERNAL\r\n")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				line, err = rd.ReadString('\n')
+				if err != nil || line != "QUIT\r\n" {
+					t.Errorf("probe quit = %q, %v", line, err)
+				}
+			}()
+			timeout := time.Second
+			if mode == "silent" {
+				timeout = 50 * time.Millisecond
+			}
+			err = probeIRCLoopback(listener.Addr().String(), timeout)
+			if mode == "multiline" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil {
+				t.Fatal("probe accepted a server that is not IRC-ready")
+			} else if mode == "silent" && !strings.Contains(err.Error(), "timeout") {
+				t.Fatalf("silent probe error = %v, want timeout", err)
+			}
+			<-done
+		})
+	}
+}
+
+func TestWaitForErgoRetriesProbe(t *testing.T) {
+	attempts, sleeps := 0, 0
+	err := waitForErgo(func() error {
+		attempts++
+		if attempts < 4 {
+			return errors.New("waiting for CAP containing sasl: EOF")
+		}
+		return nil
+	}, func(delay time.Duration) {
+		sleeps++
+		if delay != 250*time.Millisecond {
+			t.Errorf("poll delay = %v, want 250ms", delay)
+		}
+	})
+	if err != nil || attempts != 4 || sleeps != 3 {
+		t.Fatalf("waitForErgo = %v, attempts=%d sleeps=%d", err, attempts, sleeps)
+	}
+}
 
 func TestProductionEntrypointFailsClosedAndHasHardenedMode(t *testing.T) {
 	if bytes.Contains(ergoEntrypoint, []byte("jkp-test-oper-pw")) {

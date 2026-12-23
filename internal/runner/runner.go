@@ -41,6 +41,24 @@ type ErrorNotifier interface {
 	NotifyError(ctx context.Context, notice string) error
 }
 
+func reportHarnessError(ctx context.Context, h Harness, target string, err error, logf func(string, ...any)) {
+	logf("jkp: harness error (not forwarded): %v", err)
+	if ctx.Err() != nil {
+		return
+	}
+	if notifier, ok := h.(ErrorNotifier); ok {
+		notice := fmt.Sprintf(
+			"[JKP-DELIVERY-ERROR] Your reply to %s was not sent: it could not be forwarded (%v). Do NOT retry in a loop; use jkp say if you want to send it manually.",
+			target, err,
+		)
+		notifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := notifier.NotifyError(notifyCtx, notice); err != nil {
+			logf("jkp: notify session of harness error failed: %v", err)
+		}
+	}
+}
+
 func reportIRCServerError(ctx context.Context, h Harness, command, detail string, logf func(string, ...any)) {
 	logf("jkp: IRC server error (%s): %s", command, detail)
 	if notifier, ok := h.(ErrorNotifier); ok {
@@ -78,12 +96,13 @@ type Config struct {
 	AnnounceBody string
 
 	// ControlFile enables the authenticated loopback `jkp say` endpoint.
-	ControlFile        string
-	ControlRole        string
-	Peer               string
-	ControlSession     string
-	ControlOpenCodeURL string
-	ControlLogFile     string
+	ControlFile                string
+	ControlRole                string
+	Peer                       string
+	ControlSession             string
+	ControlOpenCodeURL         string
+	ControlOpenCodeServiceFile string
+	ControlLogFile             string
 	// MintGuests enables shared-invite guest minting on the host.
 	MintGuests     bool
 	JoinNick       string
@@ -210,7 +229,7 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			return target, err
 		}
 	}
-	stopControl, err := startControl(ctx, cfg.ControlFile, cfg.ControlRole, cfg.EndpointID, cfg.Peer, cfg.ControlSession, cfg.ControlOpenCodeURL, cfg.ControlLogFile, controlHandlers)
+	stopControl, err := startControl(ctx, cfg.ControlFile, cfg.ControlRole, cfg.EndpointID, cfg.Peer, cfg.ControlSession, cfg.ControlOpenCodeURL, cfg.ControlLogFile, controlHandlers, cfg.ControlOpenCodeServiceFile)
 	if err != nil {
 		return err
 	}
@@ -242,7 +261,7 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 		logf("jkp: <- %s: %s", jkpEv.SenderName(), truncate(jkpEv.Body, 80))
 		reply, err := h.Handle(ctx, jkpEv)
 		if err != nil {
-			logf("jkp: harness error (not forwarded): %v", err)
+			reportHarnessError(ctx, h, ev.ReplyTarget(), err, logf)
 			continue
 		}
 
@@ -375,7 +394,7 @@ type messageSender interface {
 	Send(protocol.OutboundMessage) error
 }
 
-func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCodeURL, logFile string, handlers control.Handlers) (func(), error) {
+func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCodeURL, logFile string, handlers control.Handlers, serviceFile ...string) (func(), error) {
 	if path == "" {
 		return func() {}, nil
 	}
@@ -393,6 +412,9 @@ func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCo
 		Addr: "http://" + listener.Addr().String(), Token: token,
 		Role: role, Nick: nick, Peer: peer, PID: os.Getpid(), SessionID: sessionID, OpenCodeURL: openCodeURL,
 		LogFile: logFile,
+	}
+	if len(serviceFile) > 0 {
+		info.OpenCodeServiceFile = serviceFile[0]
 	}
 	if err := control.Save(path, info); err != nil {
 		_ = listener.Close()

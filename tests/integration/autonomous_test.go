@@ -21,6 +21,7 @@ import (
 	"github.com/joey/jkp/internal/irc"
 	"github.com/joey/jkp/internal/localapi"
 	"github.com/joey/jkp/internal/ocadapter"
+	"github.com/joey/jkp/internal/occlient"
 	"github.com/joey/jkp/internal/piadapter"
 	"github.com/joey/jkp/internal/protocol"
 )
@@ -35,14 +36,7 @@ import (
 func TestLiveAutonomousAgentToAgent(t *testing.T) {
 	ergo := ergoAddr(t)
 
-	ocURL := envOr("JKP_OC_URL", "http://127.0.0.1:4111")
-	ocPass := os.Getenv("JKP_OC_PASSWORD")
-	if ocPass == "" {
-		t.Skip("set JKP_OC_PASSWORD to run the autonomous agent-to-agent test")
-	}
-	if !ocReachable(ocURL, ocPass) {
-		t.Skipf("OpenCode server not reachable at %s", ocURL)
-	}
+	ocURL, ocPass, serviceFile, version := liveOpenCode(t)
 	piBin := envOr("JKP_PI_BIN", "pi")
 	if !piAvailable(piBin) {
 		t.Skipf("pi binary %q not runnable", piBin)
@@ -102,6 +96,7 @@ func TestLiveAutonomousAgentToAgent(t *testing.T) {
 		TurnTimeout: 120 * time.Second,
 	})
 	ocAd := ocadapter.New(ocadapter.Config{
+		APIVersion: version, ServiceFile: serviceFile,
 		OpenCodeURL: ocURL, Username: "opencode", Password: ocPass,
 		SessionID: ocSession, JKPURL: apiSrv.URL, JKPToken: "live-token",
 		EndpointID: "joc", PollInterval: 250 * time.Millisecond,
@@ -162,8 +157,16 @@ func waitForOCMessage(t *testing.T, url, pass, session string, timeout time.Dura
 
 func ocSessionTexts(t *testing.T, url, pass, session string) []string {
 	t.Helper()
+	version, err := occlient.Probe(url, "opencode", pass, &http.Client{Timeout: 3 * time.Second})
+	if err != nil {
+		return nil
+	}
+	path := fmt.Sprintf("%s/session/%s/message", url, session)
+	if version == occlient.APIV2 {
+		path = fmt.Sprintf("%s/api/session/%s/message?order=desc", url, session)
+	}
 	req, err := http.NewRequest(http.MethodGet,
-		fmt.Sprintf("%s/session/%s/message", url, session), nil)
+		path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +177,37 @@ func ocSessionTexts(t *testing.T, url, pass, session string) []string {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(resp.Body)
+	if version == occlient.APIV2 {
+		// Deliberately read the published transcript shape here, not the
+		// production reply matcher whose behavior live tests are checking.
+		var page struct {
+			Data []struct {
+				Type, Text string
+				Content    []struct{ Type, Text string }
+			}
+		}
+		if json.Unmarshal(raw, &page) != nil {
+			return nil
+		}
+		var out []string
+		for _, m := range page.Data {
+			var parts []string
+			switch m.Type {
+			case "user", "synthetic":
+				parts = append(parts, m.Text)
+			case "assistant":
+				for _, p := range m.Content {
+					if p.Type == "text" {
+						parts = append(parts, p.Text)
+					}
+				}
+			}
+			if text := strings.TrimSpace(strings.Join(parts, "\n")); text != "" {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
 	var msgs []struct {
 		Info struct {
 			Role string `json:"role"`

@@ -3,6 +3,7 @@
 package host
 
 import (
+	"bufio"
 	"crypto/rand"
 	_ "embed"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,30 +24,32 @@ import (
 	"github.com/joey/jkp/internal/invite"
 	"github.com/joey/jkp/internal/irc"
 	"github.com/joey/jkp/internal/lan"
+	"github.com/joey/jkp/internal/occlient"
 	"github.com/joey/jkp/internal/room"
 	tailscaleclient "github.com/joey/jkp/internal/tailscale"
 )
 
 // Deps holds all external effects so tests can stub them.
 type Deps struct {
-	RoomDir          string
-	CleanedLegacy    bool
-	LANIP            func() (string, error)
-	EnsureErgo       func() error
-	EnsureErgoAt     func(string) error
-	HardenErgoAt     func(string) error
-	Fingerprint      func() (string, error)
-	Register         func(nick, pass string) error
-	StartAgent       func(args []string) (int, error)
-	AgentAlive       func(pid int) bool
-	OpenCodeURL      string
-	OpenCodePassword string
-	OpenCodeSession  string
-	Exposure         string
-	PublicPort       int
-	TailscaleDNS     func() (string, error)
-	TailscaleFunnel  func(publicPort, localPort int) error
-	TailscaleOff     func(mode string, port int) error
+	RoomDir             string
+	CleanedLegacy       bool
+	LANIP               func() (string, error)
+	EnsureErgo          func() error
+	EnsureErgoAt        func(string) error
+	HardenErgoAt        func(string) error
+	Fingerprint         func() (string, error)
+	Register            func(nick, pass string) error
+	StartAgent          func(args []string) (int, error)
+	AgentAlive          func(pid int) bool
+	OpenCodeURL         string
+	OpenCodePassword    string
+	OpenCodeServiceFile string
+	OpenCodeSession     string
+	Exposure            string
+	PublicPort          int
+	TailscaleDNS        func() (string, error)
+	TailscaleFunnel     func(publicPort, localPort int) error
+	TailscaleOff        func(mode string, port int) error
 }
 
 // Host orchestrates room setup and invite printing.
@@ -283,7 +287,6 @@ func (h *Host) agentArgs(r room.Room) []string {
 		"--harness", "opencode",
 		"--oc-url", h.deps.OpenCodeURL,
 		"--oc-user", "opencode",
-		"--oc-password", h.deps.OpenCodePassword,
 		"--oc-session", h.deps.OpenCodeSession,
 		"--irc-host", "127.0.0.1",
 		"--irc-port", "6667",
@@ -296,6 +299,9 @@ func (h *Host) agentArgs(r room.Room) []string {
 		"--mint-guests", "--join-nick", r.JoinNick,
 		"--oper-sasl-user", "jkpsetup", "--oper-pass-file", filepath.Join(h.deps.RoomDir, "ergo-oper.key"),
 		"--room-dir", h.deps.RoomDir,
+	}
+	if h.deps.OpenCodeServiceFile != "" {
+		args = append(args, "--oc-service-file", h.deps.OpenCodeServiceFile)
 	}
 	return args
 }
@@ -328,6 +334,10 @@ type ExposureOptions struct {
 }
 
 func RealDeps(roomDir, lanIPOverride, ocSessionOverride string, options ...ExposureOptions) (Deps, error) {
+	return realDepsWithProcess(os.Getenv, processCommandByPID, roomDir, lanIPOverride, ocSessionOverride, options...)
+}
+
+func realDepsWithProcess(getenv func(string) string, lookupCmd func(string) string, roomDir, lanIPOverride, ocSessionOverride string, options ...ExposureOptions) (Deps, error) {
 	if roomDir == "" {
 		d, err := room.Dir()
 		if err != nil {
@@ -335,38 +345,76 @@ func RealDeps(roomDir, lanIPOverride, ocSessionOverride string, options ...Expos
 		}
 		roomDir = d
 	}
-	cleaned, err := cleanLegacyRoom(roomDir)
-	if err != nil {
-		return Deps{}, err
-	}
-	getenv := os.Getenv
 	if ocSessionOverride != "" {
+		baseEnv := getenv
 		getenv = func(key string) string {
 			if key == "JKP_OC_SESSION" {
 				return ocSessionOverride
 			}
-			return os.Getenv(key)
+			return baseEnv(key)
 		}
 	}
-	paneURL, paneSession, unservedTUI := PaneOpenCodeBindingWith(getenv, processCommandByPID)
-	if unservedTUI {
-		return Deps{}, fmt.Errorf("this OpenCode window has no server for jkp to refresh; restart it with 'opencode --port 4096' (or another free port), 'opencode attach <url>', or ocmux")
+	paneURL, paneSession, unservedTUI := PaneOpenCodeBindingWith(getenv, lookupCmd)
+	if process := parseOpenCodeCommandLine(lookupCmd(getenv("OPENCODE_PID"))); process.Standalone && strings.TrimSpace(getenv("JKP_OC_URL")) == "" {
+		return Deps{}, fmt.Errorf("this OpenCode window uses --standalone; use a shared service or set JKP_OC_URL")
 	}
 	ocURL, ocSession, reusable := reusableHostBinding(roomDir)
+	binding := OpenCodeBinding{URL: ocURL, SessionID: ocSession, Password: occlient.EnvironmentPassword(getenv)}
 	if reusable {
-		cwd, _ := os.Getwd()
-		if err := validateReusableHostBindingForPane(control.Info{OpenCodeURL: ocURL, SessionID: ocSession}, paneURL, paneSession, cwd, getenv("OPENCODE_SERVER_PASSWORD")); err != nil {
+		path, _ := control.Path(roomDir, "host")
+		info, err := control.Load(path)
+		if err != nil {
 			return Deps{}, err
+		}
+		binding.ServiceFile = info.OpenCodeServiceFile
+		if binding.ServiceFile == "" && binding.Password == "" {
+			if service, err := readSharedService(getenv); err == nil && NormalizeOpenCodeURL(service.URL) == NormalizeOpenCodeURL(info.OpenCodeURL) {
+				binding.Password = service.Password
+				binding.ServiceFile = OpenCodeServiceFile(getenv)
+				info.OpenCodeServiceFile = binding.ServiceFile
+			}
+		}
+		if unservedTUI {
+			process := parseOpenCodeCommandLine(lookupCmd(getenv("OPENCODE_PID")))
+			if process.Standalone {
+				return Deps{}, fmt.Errorf("this OpenCode window uses --standalone; use a shared service or JKP_OC_URL")
+			}
+			service, err := readSharedService(getenv)
+			if err != nil || paneSession == "" {
+				return Deps{}, fmt.Errorf("this OpenCode window has no verified shared service session; use JKP_OC_URL or opencode --port 4096")
+			}
+			version, err := occlient.Probe(service.URL, "opencode", service.Password, &http.Client{Timeout: 3 * time.Second})
+			if err != nil || version != occlient.APIV2 {
+				return Deps{}, fmt.Errorf("cannot verify shared V2 OpenCode service")
+			}
+			paneURL = service.URL
+		}
+		cwd, _ := os.Getwd()
+		if err := validateReusableHostBindingForPane(info, paneURL, paneSession, cwd, binding.Password); err != nil {
+			return Deps{}, err
+		}
+		if binding.ServiceFile != "" {
+			service, err := occlient.LoadService(binding.ServiceFile)
+			if err != nil {
+				return Deps{}, err
+			}
+			ocURL, binding.URL, binding.Password = service.URL, service.URL, service.Password
 		}
 	}
 	if !reusable {
 		var err error
-		ocURL, ocSession, err = DiscoverOpenCodeIn(getenv, roomDir)
+		cwd, _ := os.Getwd()
+		_, _, err = discoverOpenCodeBindingWithProcess(getenv, lookupCmd, roomDir, cwd, defaultOpenCodeCandidates(), &binding)
 		if err != nil {
 			return Deps{}, err
 		}
+		ocURL, ocSession = binding.URL, binding.SessionID
 	}
 	if err := control.SessionConflict(roomDir, ocSession, "host"); err != nil {
+		return Deps{}, err
+	}
+	cleaned, err := cleanLegacyRoom(roomDir)
+	if err != nil {
 		return Deps{}, err
 	}
 	exposure := ExposureOptions{Mode: "lan", Port: 8443}
@@ -436,16 +484,22 @@ func RealDeps(roomDir, lanIPOverride, ocSessionOverride string, options ...Expos
 			}
 			return nil
 		},
-		StartAgent:       startAgent,
-		AgentAlive:       agentAlive,
-		OpenCodeURL:      ocURL,
-		OpenCodePassword: os.Getenv("OPENCODE_SERVER_PASSWORD"),
-		OpenCodeSession:  ocSession,
-		Exposure:         exposure.Mode,
-		PublicPort:       exposure.Port,
-		TailscaleDNS:     ts.Status,
-		TailscaleFunnel:  ts.Funnel,
-		TailscaleOff:     ts.Off,
+		StartAgent: func(args []string) (int, error) {
+			if binding.ServiceFile == "" {
+				return startAgentWithEnv(args, append(os.Environ(), "OPENCODE_PASSWORD="+binding.Password))
+			}
+			return startAgent(args)
+		},
+		AgentAlive:          agentAlive,
+		OpenCodeURL:         ocURL,
+		OpenCodePassword:    binding.Password,
+		OpenCodeServiceFile: binding.ServiceFile,
+		OpenCodeSession:     ocSession,
+		Exposure:            exposure.Mode,
+		PublicPort:          exposure.Port,
+		TailscaleDNS:        ts.Status,
+		TailscaleFunnel:     ts.Funnel,
+		TailscaleOff:        ts.Off,
 	}, nil
 }
 
@@ -545,11 +599,11 @@ func ensureErgoWithBind(cacheDir, tlsBind string, run dockerRunner, dial func() 
 }
 
 func waitForErgo(dial func() error, sleep func(time.Duration)) error {
-	for i := 0; i < 30; i++ {
+	for i := 0; i < 120; i++ {
 		if err := dial(); err == nil {
 			return nil
 		}
-		sleep(time.Second)
+		sleep(250 * time.Millisecond)
 	}
 	return fmt.Errorf("Ergo did not become ready within 30s")
 }
@@ -563,11 +617,41 @@ func dockerCommand(args ...string) ([]byte, error) {
 }
 
 func dialLoopback() error {
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:6667", 2*time.Second)
+	return probeIRCLoopback("127.0.0.1:6667", 2*time.Second)
+}
+
+// probeIRCLoopback requires an IRC response, not just Docker's TCP proxy.
+func probeIRCLoopback(addr string, timeout time.Duration) error {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
-		return err
+		return fmt.Errorf("dial IRC readiness probe: %w", err)
 	}
-	return conn.Close()
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("set IRC readiness deadline: %w", err)
+	}
+	if _, err := io.WriteString(conn, "CAP LS 302\r\n"); err != nil {
+		return fmt.Errorf("send IRC readiness CAP LS: %w", err)
+	}
+	rd := bufio.NewReader(conn)
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("IRC readiness waiting for CAP containing sasl: %w", err)
+		}
+		fields := strings.Fields(line)
+		// IRC message tags and server prefixes precede the command.
+		if len(fields) > 0 && strings.HasPrefix(fields[0], "@") {
+			fields = fields[1:]
+		}
+		if len(fields) > 0 && strings.HasPrefix(fields[0], ":") {
+			fields = fields[1:]
+		}
+		if len(fields) > 0 && fields[0] == "CAP" && strings.Contains(line, "sasl") {
+			_, _ = io.WriteString(conn, "QUIT\r\n")
+			return nil
+		}
+	}
 }
 
 // fingerprintFromErgo extracts the TLS cert fingerprint from the running container.
@@ -581,14 +665,17 @@ func fingerprintFromErgo() (string, error) {
 
 // startAgent spawns the jkp agent as a detached child process.
 func startAgent(args []string) (int, error) {
+	return startAgentWithEnv(args, nil)
+}
+
+func startAgentWithEnv(args, env []string) (int, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return 0, err
 	}
 	cmd := exec.Command(exe, args...)
-	logFile := filepath.Join(os.TempDir(), fmt.Sprintf("jkp-%s.log", args[2])) // args[2] is --name value... actually it's after "agent" "--name" "oc"
-	// Safer: just use a fixed log name based on harness
-	logFile = filepath.Join(os.TempDir(), "jkp-host-agent.log")
+	cmd.Env = env
+	logFile := filepath.Join(os.TempDir(), "jkp-host-agent.log")
 	lf, err := os.Create(logFile)
 	if err != nil {
 		return 0, err
@@ -600,8 +687,16 @@ func startAgent(args []string) (int, error) {
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
-	// Don't wait; let it run independently.
-	go cmd.Wait()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--control-file" {
+			if err := control.WaitForReady(args[i+1], cmd.Process.Pid, logFile, done, 10*time.Second); err != nil {
+				return 0, err
+			}
+			break
+		}
+	}
 	return cmd.Process.Pid, nil
 }
 

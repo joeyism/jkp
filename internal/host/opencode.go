@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,13 +15,27 @@ import (
 	"time"
 
 	"github.com/joey/jkp/internal/control"
+	"github.com/joey/jkp/internal/occlient"
 	"github.com/joey/jkp/internal/room"
 )
 
 // DiscoverOpenCodeIn binds this pane's OpenCode server and session.
 func DiscoverOpenCodeIn(getenv func(string) string, controlDir string) (string, string, error) {
+	b, err := DiscoverOpenCodeBindingIn(getenv, controlDir)
+	return b.URL, b.SessionID, err
+}
+
+// OpenCodeBinding carries one verified connection without losing its credential source.
+type OpenCodeBinding struct {
+	URL, Password, ServiceFile, SessionID string
+	APIVersion                            occlient.APIVersion
+}
+
+func DiscoverOpenCodeBindingIn(getenv func(string) string, controlDir string) (OpenCodeBinding, error) {
 	cwd, _ := os.Getwd()
-	return discoverOpenCodeWithProcess(getenv, processCommandByPID, controlDir, cwd, defaultOpenCodeCandidates())
+	var binding OpenCodeBinding
+	_, _, err := discoverOpenCodeBindingWithProcess(getenv, processCommandByPID, controlDir, cwd, defaultOpenCodeCandidates(), &binding)
+	return binding, err
 }
 
 func discoverOpenCode(getenv func(string) string, controlDir, cwd string) (string, string, error) {
@@ -47,6 +62,10 @@ func discoverOpenCodeWithCandidates(getenv func(string) string, controlDir, cwd 
 }
 
 func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(string) string, controlDir, cwd string, candidates []string) (string, string, error) {
+	return discoverOpenCodeBindingWithProcess(getenv, lookupCmd, controlDir, cwd, candidates, nil)
+}
+
+func discoverOpenCodeBindingWithProcess(getenv func(string) string, lookupCmd func(string) string, controlDir, cwd string, candidates []string, binding *OpenCodeBinding) (string, string, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -56,10 +75,24 @@ func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(stri
 	if len(candidates) == 0 {
 		candidates = defaultOpenCodeCandidates()
 	}
-	password := getenv("OPENCODE_SERVER_PASSWORD")
+	password := occlient.EnvironmentPassword(getenv)
 	paneURL, session, unservedTUI := PaneOpenCodeBindingWith(getenv, lookupCmd)
+	process := paneProcessInfo{}
+	if pid := strings.TrimSpace(getenv("OPENCODE_PID")); pid != "" {
+		process = parseOpenCodeCommandLine(lookupCmd(pid))
+	}
+	if process.Standalone && strings.TrimSpace(getenv("JKP_OC_URL")) == "" {
+		return "", "", fmt.Errorf("this OpenCode window uses --standalone; set JKP_OC_URL to its server URL or use the shared OpenCode service")
+	}
 	if unservedTUI {
-		return "", "", fmt.Errorf("this OpenCode window has no server for jkp to refresh; restart it with 'opencode --port 4096' (or another free port), 'opencode attach <url>', or ocmux")
+		if process.Standalone {
+			return "", "", fmt.Errorf("this OpenCode window uses --standalone; set JKP_OC_URL to its server URL or use the shared OpenCode service")
+		}
+		service, serviceErr := readSharedService(getenv)
+		if serviceErr != nil {
+			return "", "", fmt.Errorf("this OpenCode window has no discoverable server for jkp: %w; use `opencode --port 4096`, `opencode serve` plus `--server`, or ocmux", serviceErr)
+		}
+		paneURL = service.URL
 	}
 	bound, err := boundOpenCodeSessions(controlDir)
 	if err != nil {
@@ -70,6 +103,9 @@ func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(stri
 	if explicitURL != "" {
 		urls = append(urls, explicitURL)
 	} else {
+		if service, serviceErr := readSharedService(getenv); serviceErr == nil {
+			urls = append(urls, service.URL)
+		}
 		if registryURL := ocmuxURLForCwd(cwd, getenv); registryURL != "" {
 			urls = append(urls, registryURL)
 		}
@@ -79,7 +115,78 @@ func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(stri
 	cwdCanonical := canonicalPath(cwd)
 	sawServer, sawOtherDirectory := false, false
 	for _, candidate := range urls {
-		pathInfo, ok := fetchOpenCodePath(candidate, password)
+		candidatePassword := password
+		serviceFile := ""
+		if service, serviceErr := readSharedService(getenv); serviceErr == nil && NormalizeOpenCodeURL(service.URL) == NormalizeOpenCodeURL(candidate) && (candidatePassword == "" || explicitURL == "" || unservedTUI) {
+			candidatePassword = service.Password
+			serviceFile = OpenCodeServiceFile(getenv)
+		}
+		finish := func(id string, version occlient.APIVersion) (string, string, error) {
+			if binding != nil {
+				*binding = OpenCodeBinding{URL: candidate, Password: candidatePassword, ServiceFile: serviceFile, SessionID: id, APIVersion: version}
+			}
+			return candidate, id, nil
+		}
+		version, probeErr := occlient.Probe(candidate, "opencode", candidatePassword, &http.Client{Timeout: 3 * time.Second})
+		if probeErr != nil {
+			if explicitURL != "" {
+				return "", "", fmt.Errorf("cannot identify OpenCode API at %s: %w; for a served OpenCode 1 instance, start `opencode --port 4096`", candidate, probeErr)
+			}
+			continue
+		}
+		if unservedTUI && (version != occlient.APIV2 || session == "") {
+			return "", "", fmt.Errorf("this OpenCode window has no verified session on the shared V2 service; use `opencode --port 4096` or set JKP_OC_URL and JKP_OC_SESSION")
+		}
+		if version == occlient.APIV2 {
+			sawServer = true
+			client := occlient.Client{
+				BaseURL: candidate, Username: "opencode", Password: candidatePassword,
+				Version: version, HTTP: &http.Client{Timeout: 10 * time.Second},
+				ServiceFile: serviceFile, SessionID: session, Directory: cwdCanonical,
+			}
+			if session != "" {
+				ocSession, err := client.GetSession(context.Background(), session)
+				candidate, candidatePassword = client.BaseURL, client.Password
+				if err != nil || ocSession.ID == "" || ocSession.ParentID != "" || ocSession.Directory == "" || canonicalPath(ocSession.Directory) != cwdCanonical {
+					if err != nil {
+						if unservedTUI {
+							return "", "", fmt.Errorf("cannot verify OpenCode session %s on the shared service: %w; restart this window with `opencode --port 4096` or attach it to a reachable server", session, err)
+						}
+						return "", "", fmt.Errorf("cannot verify OpenCode session %s: %w", session, err)
+					}
+					return "", "", fmt.Errorf("OpenCode session %s is not a top-level session for %s", session, cwdCanonical)
+				}
+				if bound[session] {
+					return "", "", fmt.Errorf("OpenCode session %s is already bound to another jkp agent", session)
+				}
+				return finish(session, version)
+			}
+			sessions, err := client.ListSessions(context.Background(), cwdCanonical)
+			candidate, candidatePassword = client.BaseURL, client.Password
+			if err != nil {
+				if explicitURL != "" {
+					return "", "", fmt.Errorf("cannot list OpenCode sessions at %s: %w", candidate, err)
+				}
+				continue
+			}
+			normalized := make([]ocSession, 0, len(sessions))
+			for _, current := range sessions {
+				if current.Archived || current.ParentID != "" || current.Directory == "" {
+					continue
+				}
+				normalized = append(normalized, ocSession{
+					ID: current.ID, ParentID: current.ParentID, Directory: current.Directory,
+					Time: struct {
+						Updated int64 `json:"updated"`
+					}{Updated: current.Updated},
+				})
+			}
+			if id := pickUnboundSession(normalized, bound, cwdCanonical); id != "" {
+				return finish(id, version)
+			}
+			continue
+		}
+		pathInfo, ok := fetchOpenCodePath(candidate, candidatePassword)
 		if !ok {
 			continue
 		}
@@ -92,16 +199,16 @@ func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(stri
 			continue
 		}
 		if session != "" {
-			sess, found := fetchOpenCodeSession(candidate, password, cwdCanonical, session)
+			sess, found := fetchOpenCodeSession(candidate, candidatePassword, cwdCanonical, session)
 			if !found || sess.ParentID != "" || (sess.Directory != "" && canonicalPath(sess.Directory) != cwdCanonical) {
 				return "", "", fmt.Errorf("OpenCode session %s is not a top-level session for %s", session, cwdCanonical)
 			}
 			if bound[session] {
 				return "", "", fmt.Errorf("OpenCode session %s is already bound to another jkp agent", session)
 			}
-			return candidate, session, nil
+			return finish(session, version)
 		}
-		sessions, ok := fetchSessions(candidate, password, cwdCanonical)
+		sessions, ok := fetchSessions(candidate, candidatePassword, cwdCanonical)
 		if !ok {
 			if explicitURL != "" {
 				return "", "", fmt.Errorf("cannot list OpenCode sessions at %s", candidate)
@@ -109,7 +216,7 @@ func discoverOpenCodeWithProcess(getenv func(string) string, lookupCmd func(stri
 			continue
 		}
 		if id := pickUnboundSession(sessions, bound, cwdCanonical); id != "" {
-			return candidate, id, nil
+			return finish(id, version)
 		}
 	}
 	if sawOtherDirectory {
@@ -125,6 +232,7 @@ type paneProcessInfo struct {
 	SessionID   string
 	ServerURL   string
 	UnservedTUI bool
+	Standalone  bool
 }
 
 // processCommandByPID returns the process command line for the OpenCode pane
@@ -153,6 +261,7 @@ func parseOpenCodeCommandLine(command string) paneProcessInfo {
 	port := 0
 	commandName := ""
 	attach := false
+	standalone := false
 	serverOnly := map[string]bool{
 		"serve": true, "web": true, "run": true, "acp": true, "mcp": true,
 		"completion": true, "debug": true, "providers": true, "auth": true,
@@ -169,6 +278,10 @@ func parseOpenCodeCommandLine(command string) paneProcessInfo {
 		field := fields[i]
 		if field == "attach" {
 			commandName, attach = "attach", true
+			continue
+		}
+		if field == "--standalone" {
+			standalone = true
 			continue
 		}
 		if field == "-s" || field == "--session" {
@@ -204,6 +317,17 @@ func parseOpenCodeCommandLine(command string) paneProcessInfo {
 			}
 			continue
 		}
+		if field == "--server" {
+			if i+1 < len(fields) {
+				i++
+				info.ServerURL = NormalizeOpenCodeURL(fields[i])
+			}
+			continue
+		}
+		if value, ok := strings.CutPrefix(field, "--server="); ok {
+			info.ServerURL = NormalizeOpenCodeURL(value)
+			continue
+		}
 		if value, ok := strings.CutPrefix(field, "--hostname="); ok {
 			hostname = value
 			continue
@@ -233,6 +357,7 @@ func parseOpenCodeCommandLine(command string) paneProcessInfo {
 		info.ServerURL = NormalizeOpenCodeURL("http://" + net.JoinHostPort(hostname, strconv.Itoa(port)))
 	}
 	info.UnservedTUI = info.ServerURL == "" && (commandName == "" || commandName == "attach")
+	info.Standalone = standalone
 	return info
 }
 
@@ -302,6 +427,37 @@ func PaneOpenCodeBindingWith(getenv func(string) string, lookupCmd func(string) 
 func PaneOpenCodeBinding(getenv func(string) string) (serverURL, sessionID string) {
 	serverURL, sessionID, _ = PaneOpenCodeBindingWith(getenv, processCommandByPID)
 	return serverURL, sessionID
+}
+
+type sharedService = occlient.Service
+
+func readSharedService(getenv func(string) string) (sharedService, error) {
+	return loadSharedService(occlient.ServiceFile(getenv))
+}
+
+// OpenCodeServiceFile returns the path of the shared OpenCode service
+// registration. An explicit override is useful for non-default state homes.
+func OpenCodeServiceFile(getenv func(string) string) string {
+	return occlient.ServiceFile(getenv)
+}
+
+// LoadOpenCodeServiceFile reads a registered shared-service endpoint and its
+// password. Callers must not log the returned password.
+func LoadOpenCodeServiceFile(path string) (serverURL, password string, err error) {
+	service, err := loadSharedService(path)
+	if err != nil {
+		return "", "", err
+	}
+	return service.URL, service.Password, nil
+}
+
+func loadSharedService(path string) (sharedService, error) {
+	service, err := occlient.LoadService(path)
+	if err != nil {
+		return sharedService{}, err
+	}
+	service.URL = NormalizeOpenCodeURL(service.URL)
+	return service, nil
 }
 
 func noServerForDirectory(cwd, other string) error {
@@ -425,6 +581,9 @@ func fetchOpenCodeSession(baseURL, password, cwd, sessionID string) (ocSession, 
 	if out.ID == "" {
 		out.ID = sessionID
 	}
+	if out.ID != sessionID {
+		return ocSession{}, false
+	}
 	return out, true
 }
 
@@ -443,7 +602,7 @@ func openCodeGet(baseURL, password, path, directory string, out any) error {
 		return err
 	}
 	req.SetBasicAuth("opencode", password)
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	resp, err := occlient.SafeHTTPClient(&http.Client{Timeout: 3 * time.Second}).Do(req)
 	if err != nil {
 		return err
 	}
@@ -471,7 +630,7 @@ func fetchSessions(baseURL, password string, directory ...string) ([]ocSession, 
 	if req.Header.Get("Authorization") == "" {
 		req.SetBasicAuth("opencode", "jkp-oc-token")
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := occlient.SafeHTTPClient(&http.Client{Timeout: 3 * time.Second})
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, false
@@ -587,11 +746,39 @@ func validateReusableHostBinding(info control.Info, requestedSession, cwd, passw
 }
 
 func validateReusableHostBindingForPane(info control.Info, requestedURL, requestedSession, cwd, password string) error {
+	if info.OpenCodeServiceFile != "" {
+		service, err := occlient.LoadService(info.OpenCodeServiceFile)
+		if err != nil {
+			return err
+		}
+		// The registration path identifies the shared server. Its endpoint may
+		// have changed; verify the exact session at the current endpoint below.
+		info.OpenCodeURL = service.URL
+		password = service.Password
+	}
 	if requestedURL != "" && NormalizeOpenCodeURL(requestedURL) != NormalizeOpenCodeURL(info.OpenCodeURL) {
 		return fmt.Errorf("a jkp host room is already bound to OpenCode session %s at %s; run jkp reset first to host from %s", info.SessionID, info.OpenCodeURL, requestedURL)
 	}
 	if requestedSession != "" && requestedSession != info.SessionID {
 		return fmt.Errorf("a jkp host room is already bound to OpenCode session %s; run jkp reset first to host from session %s", info.SessionID, requestedSession)
+	}
+	version, err := occlient.Probe(info.OpenCodeURL, "opencode", password, &http.Client{Timeout: 3 * time.Second})
+	if err != nil {
+		return fmt.Errorf("cannot verify reusable OpenCode binding: %w", err)
+	}
+	if info.OpenCodeServiceFile != "" && version != occlient.APIV2 {
+		return fmt.Errorf("replacement OpenCode shared service is not V2")
+	}
+	if version == occlient.APIV2 {
+		client := occlient.Client{BaseURL: info.OpenCodeURL, Password: password, Version: version, HTTP: &http.Client{Timeout: 3 * time.Second}, ServiceFile: info.OpenCodeServiceFile, SessionID: info.SessionID, Directory: cwd}
+		session, err := client.GetSession(context.Background(), info.SessionID)
+		if err != nil {
+			return err
+		}
+		if session.Directory == "" || canonicalPath(session.Directory) != canonicalPath(cwd) {
+			return fmt.Errorf("OpenCode session %s directory does not match %s; run jkp reset first", info.SessionID, cwd)
+		}
+		return nil
 	}
 	pathInfo, ok := fetchOpenCodePath(info.OpenCodeURL, password)
 	if !ok || !pathServesCwd(pathInfo, canonicalPath(cwd)) {
@@ -602,7 +789,7 @@ func validateReusableHostBindingForPane(info control.Info, requestedURL, request
 		return fmt.Errorf("a jkp host room is already bound to OpenCode session %s in %s; run jkp reset first to host from %s", info.SessionID, boundDir, canonicalPath(cwd))
 	}
 	session, ok := fetchOpenCodeSession(info.OpenCodeURL, password, canonicalPath(cwd), info.SessionID)
-	if !ok {
+	if !ok || session.ParentID != "" {
 		return fmt.Errorf("a jkp host room is already bound to OpenCode session %s, but that session cannot be verified in %s; run jkp reset first to host from this session", info.SessionID, canonicalPath(cwd))
 	}
 	if session.Directory != "" && canonicalPath(session.Directory) != canonicalPath(cwd) {
@@ -613,8 +800,25 @@ func validateReusableHostBindingForPane(info control.Info, requestedURL, request
 
 // OpenCodeSessionUpdated returns the server's update timestamp for sessionID.
 func OpenCodeSessionUpdated(baseURL, password, sessionID string) (int64, bool) {
-	if session, ok := fetchOpenCodeSession(baseURL, password, "", sessionID); ok {
-		return session.Time.Updated, true
+	version, err := occlient.Probe(baseURL, "opencode", password, &http.Client{Timeout: 3 * time.Second})
+	if err != nil {
+		// Keep compatibility with old V1 servers exposing only session reads.
+		// Authentication/transport/invalid identity failures never fall back.
+		if strings.Contains(err.Error(), "/path: HTTP 404") {
+			if session, ok := fetchOpenCodeSession(baseURL, password, "", sessionID); ok {
+				return session.Time.Updated, true
+			}
+		}
+		return 0, false
+	}
+	if version == occlient.APIV2 {
+		client := occlient.Client{BaseURL: baseURL, Password: password, Version: version, HTTP: &http.Client{Timeout: 3 * time.Second}}
+		session, err := client.GetSession(context.Background(), sessionID)
+		return session.Updated, err == nil
+	}
+	client := occlient.Client{BaseURL: baseURL, Password: password, Version: version, HTTP: &http.Client{Timeout: 3 * time.Second}}
+	if session, err := client.GetSession(context.Background(), sessionID); err == nil && session.ID == sessionID {
+		return session.Updated, true
 	}
 	sessions, ok := fetchSessions(baseURL, password)
 	if !ok {

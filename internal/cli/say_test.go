@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/joey/jkp/internal/control"
+	"github.com/joey/jkp/internal/host"
 	"github.com/joey/jkp/internal/roster"
 )
 
@@ -21,6 +23,14 @@ func TestDiscoverOCSessionFiltersDirectoryAndSubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/info" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/global/health" {
+			_, _ = w.Write([]byte(`{"healthy":true}`))
+			return
+		}
 		if got := r.URL.Query().Get("directory"); got != cwd {
 			t.Errorf("session directory query = %q, want %q", got, cwd)
 		}
@@ -34,6 +44,110 @@ func TestDiscoverOCSessionFiltersDirectoryAndSubagents(t *testing.T) {
 	got, err := discoverOCSession(server.URL, "opencode", "secret")
 	if err != nil || got != "top" {
 		t.Fatalf("discoverOCSession = %q, %v; want top-level cwd session", got, err)
+	}
+}
+
+func TestBindExactSessionAgentAutoV2(t *testing.T) {
+	cwd, _ := os.Getwd()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session":
+			_, _ = fmt.Fprintf(w, `{"data":[
+				{"id":"archived","time":{"updated":500,"archived":1},"location":{"directory":%q}},
+				{"id":"child","parentID":"root","time":{"updated":400},"location":{"directory":%q}},
+				{"id":"other","time":{"updated":300},"location":{"directory":"/other"}},
+				{"id":"root","time":{"updated":200},"location":{"directory":%q}}
+			],"cursor":{}}`, cwd, cwd, cwd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	got, err := discoverOCSession(server.URL, "opencode", "")
+	if err != nil || got != "root" {
+		t.Fatalf("auto binding = %q, %v", got, err)
+	}
+}
+
+func TestBindExactSessionAgentAutoNeverSubstitutesNeighbor(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session/exact":
+			_, _ = w.Write([]byte(`{"data":{"id":"exact","time":{"archived":1},"location":{"directory":"/work"}}}`))
+		default:
+			t.Errorf("agent substituted another session via %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c := New(nil, &bytes.Buffer{}, &bytes.Buffer{})
+	c.Env = func(k string) string {
+		if k == "OPENCODE_SESSION_ID" {
+			return "exact"
+		}
+		return ""
+	}
+	err := c.agent([]string{"--name", "guest", "--harness", "opencode", "--oc-url", server.URL, "--oc-session", "auto", "--irc-password", "unused"})
+	if err == nil || !strings.Contains(err.Error(), "archived") {
+		t.Fatalf("agent exact-session rejection: %v", err)
+	}
+}
+
+func TestBindExactSessionSayAndLogV2Credentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, _ := r.BasicAuth()
+		if pass != "secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session/a":
+			_, _ = w.Write([]byte(`{"data":{"id":"a","location":{"directory":"/work"},"time":{"updated":1}}}`))
+		case "/api/session/b":
+			_, _ = w.Write([]byte(`{"data":{"id":"b","location":{"directory":"/work"},"time":{"updated":2}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "service.json")
+	data, _ := json.Marshal(map[string]any{"url": server.URL, "password": "secret", "pid": os.Getpid()})
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	infos := []control.Info{
+		{Role: "guest", Nick: "a", SessionID: "a", OpenCodeURL: server.URL, OpenCodeServiceFile: path},
+		{Role: "guest", Nick: "b", SessionID: "b", OpenCodeURL: server.URL, OpenCodeServiceFile: path},
+	}
+	fetch := func(info control.Info) (int64, error) {
+		serverURL, password, err := controlOpenCodeConnection(info, func(string) string { return "" })
+		if err != nil {
+			return 0, err
+		}
+		updated, ok := host.OpenCodeSessionUpdated(serverURL, password, info.SessionID)
+		if !ok {
+			return 0, fmt.Errorf("missing session")
+		}
+		return updated, nil
+	}
+	for _, id := range []string{"a", "b"} {
+		got, err := chooseSayAgentForPane(infos, id, server.URL, fetch)
+		if err != nil || got.SessionID != id {
+			t.Fatalf("explicit %s: %+v, %v", id, got, err)
+		}
+	}
+	got, err := chooseSayAgentForPane(infos, "", server.URL, fetch)
+	if err != nil || got.SessionID != "b" {
+		t.Fatalf("recent: %+v, %v", got, err)
+	}
+	if resolved, _, err := controlOpenCodeConnection(control.Info{OpenCodeURL: "http://127.0.0.1:1", OpenCodeServiceFile: path}, func(string) string { return "" }); err != nil || resolved != server.URL {
+		t.Fatal("registration did not resolve rotated endpoint")
 	}
 }
 

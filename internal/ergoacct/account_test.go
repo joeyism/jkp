@@ -92,6 +92,82 @@ done:
 	}
 }
 
+func TestRegistrarSASLMultilineCapabilities(t *testing.T) {
+	for _, capabilities := range []struct {
+		name, first, last             string
+		uncolonizedLS, uncolonizedACK bool
+	}{
+		{name: "sasl on final line", first: "account-notify", last: "sasl=PLAIN"},
+		{name: "sasl on continuation", first: "sasl=PLAIN", last: "account-notify"},
+		{name: "uncolonized ACK", last: "sasl", uncolonizedACK: true},
+		{name: "uncolonized LS and ACK", last: "sasl", uncolonizedLS: true, uncolonizedACK: true},
+	} {
+		t.Run(capabilities.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(3 * time.Second))
+				reader := bufio.NewReader(conn)
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimSpace(line)
+					switch {
+					case line == "CAP LS 302":
+						if capabilities.first != "" {
+							fmt.Fprintf(conn, ":srv CAP * LS * :%s\r\n", capabilities.first)
+							// Separate TCP writes reproduce Ergo's continuation
+							// arriving before the final capability list.
+							time.Sleep(30 * time.Millisecond)
+						}
+						colon := ":"
+						if capabilities.uncolonizedLS {
+							colon = ""
+						}
+						fmt.Fprintf(conn, ":ergo.test CAP * LS %s%s\r\n", colon, capabilities.last)
+					case line == "CAP REQ :sasl":
+						colon := ":"
+						if capabilities.uncolonizedACK {
+							colon = ""
+						}
+						fmt.Fprintf(conn, ":srv CAP * NEW :account-notify\r\n:ergo.test CAP * ACK %ssasl\r\n", colon)
+					case line == "AUTHENTICATE PLAIN":
+						fmt.Fprint(conn, "AUTHENTICATE +\r\n")
+					case strings.HasPrefix(line, "AUTHENTICATE "):
+						// Coalesce the next stage's response in the same
+						// write to check that buffered lines survive.
+						fmt.Fprint(conn, ":srv 903 setup :SASL success\r\n:srv 001 setup :welcome\r\n")
+					case strings.HasPrefix(line, "OPER "):
+						fmt.Fprint(conn, ":srv 381 setup :opered\r\n")
+					case line == "NICKSERV SAREGISTER test pw":
+						fmt.Fprint(conn, ":srv NOTICE setup :Successfully registered account test\r\n")
+					case strings.HasPrefix(line, "QUIT "):
+						return
+					}
+				}
+			}()
+			r := Registrar{Addr: ln.Addr().String(), OperUser: "admin", OperPass: "secret", UseSASL: true}
+			err = r.Register("test", "pw")
+			<-done
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestNewErgoAccountDoesNotNeedPasswordUpdate(t *testing.T) {
 	updated := false
 	err := ensureAccount("guest", func() error { return nil }, func() error {

@@ -3,6 +3,7 @@
 package ergoacct
 
 import (
+	"bufio"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -141,32 +142,82 @@ func (r Registrar) withOperator(operation func(send func(string), readUntilAny f
 	}
 	defer conn.Close()
 	send := func(line string) { _, _ = fmt.Fprintf(conn, "%s\r\n", line) }
-	readUntilAny := func(markers ...string) string {
-		buf := make([]byte, 4096)
+	reader := bufio.NewReader(conn)
+	readUntil := func(accept func(string) bool) string {
 		var all strings.Builder
 		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		for {
-			n, err := conn.Read(buf)
+			line, err := reader.ReadString('\n')
+			all.WriteString(line)
 			if err != nil {
 				break
 			}
-			all.Write(buf[:n])
-			text := all.String()
-			for _, marker := range markers {
-				if strings.Contains(text, marker) {
-					return text
-				}
+			if accept(line) {
+				return all.String()
 			}
 		}
 		return all.String()
 	}
+	readUntilAny := func(markers ...string) string {
+		return readUntil(func(line string) bool {
+			for _, marker := range markers {
+				if strings.Contains(line, marker) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	capCommand := func(line string) (string, bool, []string) {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.HasPrefix(fields[0], "@") {
+			fields = fields[1:]
+		}
+		if len(fields) > 0 && strings.HasPrefix(fields[0], ":") {
+			fields = fields[1:]
+		}
+		if len(fields) < 4 || fields[0] != "CAP" {
+			return "", false, nil
+		}
+		subcommand := fields[2]
+		continuation := fields[3] == "*"
+		capabilities := fields[3:]
+		if continuation {
+			capabilities = fields[4:]
+		}
+		if len(capabilities) > 0 {
+			capabilities[0] = strings.TrimPrefix(capabilities[0], ":")
+		}
+		return subcommand, continuation, capabilities
+	}
 	if r.UseSASL {
 		send("CAP LS 302")
-		if response := readUntilAny(" CAP "); !strings.Contains(response, "sasl") {
+		sasl, complete := false, false
+		response := readUntil(func(line string) bool {
+			command, continuation, capabilities := capCommand(line)
+			if command != "LS" {
+				return false
+			}
+			for _, capability := range capabilities {
+				name, _, _ := strings.Cut(capability, "=")
+				if name == "sasl" {
+					sasl = true
+				}
+			}
+			complete = !continuation
+			return complete
+		})
+		if !complete || !sasl {
 			return fmt.Errorf("Ergo does not advertise SASL: %s", strings.TrimSpace(response))
 		}
 		send("CAP REQ :sasl")
-		if response := readUntilAny(" CAP "); !strings.Contains(response, " ACK ") {
+		acknowledged := false
+		response = readUntil(func(line string) bool {
+			command, _, _ := capCommand(line)
+			acknowledged = command == "ACK"
+			return acknowledged || command == "NAK"
+		})
+		if !acknowledged {
 			return fmt.Errorf("Ergo SASL capability rejected: %s", strings.TrimSpace(response))
 		}
 		send("AUTHENTICATE PLAIN")

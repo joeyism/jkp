@@ -17,6 +17,7 @@ import (
 	"github.com/joey/jkp/internal/invite"
 	"github.com/joey/jkp/internal/irc"
 	"github.com/joey/jkp/internal/joinclient"
+	"github.com/joey/jkp/internal/room"
 )
 
 // TestE2EHostGuestAgentsAndSay exercises the real CLI agent processes, Ergo
@@ -73,6 +74,7 @@ func TestE2EHostGuestAgentsAndSay(t *testing.T) {
 
 	bin := buildE2EBinary(t)
 	stateDir := t.TempDir()
+	operPassFile := prepareE2EMinting(t, ergo, stateDir, hostPass, joinPass)
 
 	hostAgent := startE2EAgent(t, bin, stateDir, []string{
 		"agent", "--name", hostNick, "--harness", "opencode",
@@ -81,8 +83,10 @@ func TestE2EHostGuestAgentsAndSay(t *testing.T) {
 		"--irc-host", hostAddr, "--irc-port", strconv.Itoa(port), "--irc-password", hostPass,
 		"--control-role", "host",
 		"--control-file", filepath.Join(stateDir, "agent-host.json"), "--control-session", hostSession,
-		"--mint-guests", "--join-nick", joinNick, "--oper-addr", ergo, "--oper-user", operUser, "--oper-pass", operPass,
+		"--mint-guests", "--room-dir", stateDir, "--join-nick", joinNick,
+		"--oper-addr", ergo, "--oper-user", operUser, "--oper-pass-file", operPassFile,
 	})
+	t.Cleanup(func() { stopE2EAgent(hostAgent) })
 	waitForFile(t, filepath.Join(stateDir, "agent-host.json"), 5*time.Second)
 	tok, err := invite.Encode(invite.Invite{Host: hostAddr, Port: port, JoinNick: joinNick, JoinPassword: joinPass, Peer: hostNick, FP: strings.Repeat("ab", 32)})
 	if err != nil {
@@ -109,7 +113,7 @@ func TestE2EHostGuestAgentsAndSay(t *testing.T) {
 		"--peer", hostNick, "--control-role", "guest",
 		"--control-file", filepath.Join(stateDir, controlGuestFile(guestNick)), "--control-session", guestSession,
 	})
-	t.Cleanup(func() { stopE2EAgent(hostAgent); stopE2EAgent(guestAgent) })
+	t.Cleanup(func() { stopE2EAgent(guestAgent) })
 	waitForFile(t, filepath.Join(stateDir, controlGuestFile(guestNick)), 5*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -227,8 +231,29 @@ func eraseTestAccount(t *testing.T, addr, nick string) {
 	}
 }
 
+// prepareE2EMinting mirrors the hardened agent's operator-credential and room
+// inventory contract while using only disposable test state and Ergo accounts.
+func prepareE2EMinting(t *testing.T, ergo, stateDir, hostPass, joinPass string) string {
+	t.Helper()
+	registerTestAccount(t, ergo, "jkpsetup", operPass)
+	path := filepath.Join(stateDir, "ergo-oper.key")
+	if err := os.WriteFile(path, []byte(operPass), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := room.Create(stateDir, room.Material{
+		HostPassword: hostPass, JoinPassword: joinPass, FP: strings.Repeat("ab", 32),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func startE2EAgent(t *testing.T, bin, stateDir string, args []string) *exec.Cmd {
 	t.Helper()
+	// These agents connect only to the disposable jkp Ergo test server with
+	// registered nick/account pairs. The unhardened fixture does not publish
+	// account tags, so opt into the same nick-as-account contract as CLI join.
+	args = append(args, "--irc-nick-is-account")
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "JKP_ROOM_DIR="+stateDir)
 	log, err := os.Create(filepath.Join(stateDir, args[2]+".log"))

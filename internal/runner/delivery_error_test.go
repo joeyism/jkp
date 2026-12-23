@@ -6,10 +6,70 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joey/jkp/internal/jkpclient"
 	"github.com/joey/jkp/internal/protocol"
 )
+
+type harnessErrorNotifier struct {
+	deliveryNoticeHarness
+	t   *testing.T
+	err error
+}
+
+func (h *harnessErrorNotifier) NotifyError(ctx context.Context, notice string) error {
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 5*time.Second {
+		h.t.Errorf("notification context must have a live deadline within 5s")
+	}
+	h.notices = append(h.notices, notice)
+	return h.err
+}
+
+func TestReportHarnessError(t *testing.T) {
+	for _, mode := range []string{"notify", "cancelled", "notifier failure", "no notifier"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h := &harnessErrorNotifier{t: t}
+			var harness Harness = h
+			if mode == "cancelled" {
+				cancel()
+			}
+			if mode == "notifier failure" {
+				h.err = errors.New("notice unavailable")
+			}
+			if mode == "no notifier" {
+				harness = &condenseHarness{}
+			}
+			var logs []string
+			reportHarnessError(ctx, harness, "host-target", errors.New("decode failed"), func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			})
+			if len(logs) == 0 || logs[0] != "jkp: harness error (not forwarded): decode failed" {
+				t.Fatalf("logs = %#v", logs)
+			}
+			if mode == "cancelled" || mode == "no notifier" {
+				if len(h.notices) != 0 {
+					t.Fatalf("unexpected notification: %#v", h.notices)
+				}
+				return
+			}
+			if len(h.notices) != 1 {
+				t.Fatalf("one-way notice count = %d", len(h.notices))
+			}
+			for _, want := range []string{"[JKP-DELIVERY-ERROR]", "host-target", "reply", "not sent", "decode failed", "jkp say", "Do NOT retry in a loop"} {
+				if !strings.Contains(h.notices[0], want) {
+					t.Errorf("notice %q missing %q", h.notices[0], want)
+				}
+			}
+			if mode == "notifier failure" && (len(logs) != 2 || !strings.Contains(logs[1], "notice unavailable")) {
+				t.Fatalf("notification failure logs = %#v", logs)
+			}
+		})
+	}
+}
 
 type failingSender struct{ err error }
 
