@@ -1,6 +1,7 @@
 package room_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,54 @@ import (
 
 	"github.com/joey/jkp/internal/room"
 )
+
+func TestIRCUserAllowlistPersistsOwnerAndNamedGuests(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := room.Create(dir, room.Material{HostPassword: "h", JoinPassword: "j", FP: "fp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.SetOwnerEnabled(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.AddIRCUser(dir, "u_alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := room.AddMintedGuest(dir, "g1a2b3c4"); err != nil {
+		t.Fatal(err)
+	}
+	if !room.AllowedAccount(dir, "owner") || !room.AllowedAccount(dir, "u_alice") || !room.AllowedAccount(dir, "g1a2b3c4") || room.AllowedAccount(dir, "jkpsetup") {
+		t.Fatal("room account allowlist is incorrect")
+	}
+	users, owner, err := room.IRCUsers(dir)
+	if err != nil || !owner || len(users) != 1 || users[0] != "u_alice" {
+		t.Fatalf("users=%v owner=%v err=%v", users, owner, err)
+	}
+	if err := room.RemoveIRCUser(dir, "u_alice"); err != nil {
+		t.Fatal(err)
+	}
+	users, owner, err = room.IRCUsers(dir)
+	if err != nil || !owner || len(users) != 0 {
+		t.Fatalf("users=%v owner=%v err=%v", users, owner, err)
+	}
+}
+
+func TestMintedGuestCapacityIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := room.Create(dir, room.Material{HostPassword: "h", JoinPassword: "j", FP: "fp"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < room.MaxRoomGuests; i++ {
+		if err := room.AddMintedGuest(dir, fmt.Sprintf("g%08x", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if room.GuestCapacityAvailable(dir) {
+		t.Fatal("guest capacity remained available after cap")
+	}
+	if err := room.AddMintedGuest(dir, "gffffffff"); err == nil {
+		t.Fatal("guest account added beyond cap")
+	}
+}
 
 func TestCreateThenLoad(t *testing.T) {
 	t.Parallel()

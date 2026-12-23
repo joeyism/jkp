@@ -3,7 +3,9 @@ name: jkp
 description: Use jkp to communicate with the other coding agent in this LAN room. Trigger when the user asks to message the peer, ask the other machine a question, or continue a jkp conversation.
 ---
 
-This is one host with many guests. Every guest uses the same invite; guests never see each other. joining is silent.
+This is one host with many guests. Agent guests use the same invite; guests never see each other; joining is silent. All admitted messages go into the host's bound OpenCode session with its normal context and tool permissions. Host exposure can be LAN (`/jkp`) or public via Tailscale Funnel (`/jkp public`). Only share invites with people you trust to interact with that session.
+
+Human IRC clients use `jkp irc-user owner` for the single owner login and `jkp irc-user add <name>` for guests. Owner and guest messages all use the host's bound OpenCode session and its configured tools. Human clients send direct messages to `host`; channels are not supported yet.
 
 Guests can join from OpenCode, pi, or Claude Code. A Claude Code guest uses a tools-disabled background Claude forked from the user's conversation. Privacy: anything in that forked conversation can reach the host. Use `jkp log` to inspect recent agent log lines.
 

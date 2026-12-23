@@ -41,6 +41,24 @@ type ErrorNotifier interface {
 	NotifyError(ctx context.Context, notice string) error
 }
 
+func reportHarnessError(ctx context.Context, h Harness, target string, err error, logf func(string, ...any)) {
+	logf("jkp: harness error (not forwarded): %v", err)
+	if ctx.Err() != nil {
+		return
+	}
+	if notifier, ok := h.(ErrorNotifier); ok {
+		notice := fmt.Sprintf(
+			"[JKP-DELIVERY-ERROR] Your reply to %s was not sent: it could not be forwarded (%v). Do NOT retry in a loop; use jkp say if you want to send it manually.",
+			target, err,
+		)
+		notifyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := notifier.NotifyError(notifyCtx, notice); err != nil {
+			logf("jkp: notify session of harness error failed: %v", err)
+		}
+	}
+}
+
 func reportIRCServerError(ctx context.Context, h Harness, command, detail string, logf func(string, ...any)) {
 	logf("jkp: IRC server error (%s): %s", command, detail)
 	if notifier, ok := h.(ErrorNotifier); ok {
@@ -62,12 +80,13 @@ type Config struct {
 	Harness string
 
 	// IRC transport.
-	IRCHost     string
-	IRCPort     int
-	IRCTLS      bool
-	IRCCertFP   string
-	IRCPassword string
-	Channels    []string
+	IRCHost                       string
+	IRCPort                       int
+	IRCTLS                        bool
+	IRCCertFP                     string
+	IRCNickIsAuthenticatedAccount bool
+	IRCPassword                   string
+	Channels                      []string
 
 	// LogLevel controls progress output.
 	Log io.Writer
@@ -77,16 +96,20 @@ type Config struct {
 	AnnounceBody string
 
 	// ControlFile enables the authenticated loopback `jkp say` endpoint.
-	ControlFile        string
-	ControlRole        string
-	Peer               string
-	ControlSession     string
-	ControlOpenCodeURL string
-	ControlLogFile     string
+	ControlFile                string
+	ControlRole                string
+	Peer                       string
+	ControlSession             string
+	ControlOpenCodeURL         string
+	ControlOpenCodeServiceFile string
+	ControlLogFile             string
 	// MintGuests enables shared-invite guest minting on the host.
-	MintGuests bool
-	JoinNick   string
-	MintGuest  func() (nick, password string, err error)
+	MintGuests     bool
+	JoinNick       string
+	MintGuest      func() (nick, password string, err error)
+	AllowedAccount func(string) bool
+	TrackGuest     func(string) error
+	CanMintGuest   func() bool
 }
 
 // Run connects to IRC, binds the harness adapter, and processes events until
@@ -104,16 +127,16 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			fmt.Fprintf(cfg.Log, format+"\n", args...)
 		}
 	}
-
 	client := irc.NewRealClient(irc.RealConfig{
-		Host:     cfg.IRCHost,
-		Port:     cfg.IRCPort,
-		TLS:      cfg.IRCTLS,
-		CertFP:   cfg.IRCCertFP,
-		Nick:     cfg.EndpointID,
-		Account:  cfg.EndpointID,
-		Password: cfg.IRCPassword,
-		Channels: cfg.Channels,
+		Host:                       cfg.IRCHost,
+		Port:                       cfg.IRCPort,
+		TLS:                        cfg.IRCTLS,
+		CertFP:                     cfg.IRCCertFP,
+		NickIsAuthenticatedAccount: cfg.IRCNickIsAuthenticatedAccount,
+		Nick:                       cfg.EndpointID,
+		Account:                    cfg.EndpointID,
+		Password:                   cfg.IRCPassword,
+		Channels:                   cfg.Channels,
 		OnServerError: func(command, detail string) {
 			go func() {
 				serverErrorCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -167,6 +190,9 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			return fmt.Errorf("host guest minting requires a join nick and account minter")
 		}
 		room = newHostRoom(cfg.EndpointID, cfg.JoinNick, guestMinterFunc(cfg.MintGuest), client, client.Monitor, logf)
+		room.allowed = cfg.AllowedAccount
+		room.trackGuest = cfg.TrackGuest
+		room.canMintGuest = cfg.CanMintGuest
 		go func() {
 			for presence := range client.Presence() {
 				room.HandlePresence(presence)
@@ -203,7 +229,7 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 			return target, err
 		}
 	}
-	stopControl, err := startControl(ctx, cfg.ControlFile, cfg.ControlRole, cfg.EndpointID, cfg.Peer, cfg.ControlSession, cfg.ControlOpenCodeURL, cfg.ControlLogFile, controlHandlers)
+	stopControl, err := startControl(ctx, cfg.ControlFile, cfg.ControlRole, cfg.EndpointID, cfg.Peer, cfg.ControlSession, cfg.ControlOpenCodeURL, cfg.ControlLogFile, controlHandlers, cfg.ControlOpenCodeServiceFile)
 	if err != nil {
 		return err
 	}
@@ -235,7 +261,7 @@ func Run(ctx context.Context, cfg Config, h Harness) error {
 		logf("jkp: <- %s: %s", jkpEv.SenderName(), truncate(jkpEv.Body, 80))
 		reply, err := h.Handle(ctx, jkpEv)
 		if err != nil {
-			logf("jkp: harness error (not forwarded): %v", err)
+			reportHarnessError(ctx, h, ev.ReplyTarget(), err, logf)
 			continue
 		}
 
@@ -286,6 +312,10 @@ func handleReply(ctx context.Context, cfg Config, client messageSender, h Harnes
 		// ParseReply already handles a leading local-only marker before sends.
 		return
 	case jkpclient.ActionAckOnly:
+		if protocol.IsHumanAccount(ev.Sender.Account) {
+			deliverReply(ctx, cfg, client, h, ev, decision.Body, logf)
+			return
+		}
 		logf("jkp: skipped acknowledgement-only reply to %s", ev.ReplyTarget())
 		return
 	case jkpclient.ActionEmpty:
@@ -299,6 +329,7 @@ func deliverReply(ctx context.Context, cfg Config, client messageSender, h Harne
 	out := protocol.OutboundMessage{
 		ID: "run-reply-" + ev.ID, EndpointID: coreEndpointID(cfg),
 		Kind: ev.Kind, Target: ev.ReplyTarget(), Body: text, InReplyTo: ev.ID,
+		PlainLines: protocol.IsHumanAccount(ev.Sender.Account),
 	}
 	if err := client.Send(out); err == nil {
 		logf("jkp: -> %s: %s", out.Target, truncate(text, 80))
@@ -363,7 +394,7 @@ type messageSender interface {
 	Send(protocol.OutboundMessage) error
 }
 
-func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCodeURL, logFile string, handlers control.Handlers) (func(), error) {
+func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCodeURL, logFile string, handlers control.Handlers, serviceFile ...string) (func(), error) {
 	if path == "" {
 		return func() {}, nil
 	}
@@ -381,6 +412,9 @@ func startControl(ctx context.Context, path, role, nick, peer, sessionID, openCo
 		Addr: "http://" + listener.Addr().String(), Token: token,
 		Role: role, Nick: nick, Peer: peer, PID: os.Getpid(), SessionID: sessionID, OpenCodeURL: openCodeURL,
 		LogFile: logFile,
+	}
+	if len(serviceFile) > 0 {
+		info.OpenCodeServiceFile = serviceFile[0]
 	}
 	if err := control.Save(path, info); err != nil {
 		_ = listener.Close()

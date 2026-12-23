@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,10 +12,150 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joey/jkp/internal/control"
 	"github.com/joey/jkp/internal/roster"
 )
+
+func readyInfo(pid int) control.Info {
+	return control.Info{Addr: "http://127.0.0.1:1234", Token: "secret", Role: "host", Nick: "host", PID: pid, SessionID: "ses_host"}
+}
+
+func TestSaveAtomicallyReplacesControlFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, control.HostFileName)
+	if err := control.Save(path, readyInfo(7)); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.Save(path, readyInfo(8)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(old)
+	var previous control.Info
+	if err != nil || json.Unmarshal(data, &previous) != nil || previous.PID != 7 {
+		t.Fatalf("old open file changed during overwrite: %s, %v", data, err)
+	}
+	got, err := control.Load(path)
+	if err != nil || got.PID != 8 {
+		t.Fatalf("overwrite = %+v, %v", got, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("control file stat = %v, %v; want 0600", fi, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != control.HostFileName {
+		t.Fatalf("leftover files: %v, %v", entries, err)
+	}
+}
+
+func TestWaitForReadyMatchingPID(t *testing.T) {
+	for _, initial := range []string{"missing", "stale", "partial"} {
+		t.Run(initial, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), control.HostFileName)
+			switch initial {
+			case "stale":
+				if err := control.Save(path, readyInfo(7)); err != nil {
+					t.Fatal(err)
+				}
+			case "partial":
+				if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- control.WaitForReady(path, 8, "", nil, 2*time.Second)
+			}()
+			select {
+			case err := <-result:
+				t.Fatalf("returned before matching file was written: %v", err)
+			case <-time.After(75 * time.Millisecond):
+			}
+			if err := control.Save(path, readyInfo(8)); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWaitForReadyExitedIncludesLog(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "agent.log")
+	if err := os.WriteFile(logPath, []byte(" \nirc connect: waiting for CAP containing sasl: EOF\n "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	exited <- errors.New("exit status 1")
+	start := time.Now()
+	err := control.WaitForReady(filepath.Join(dir, "missing.json"), 8, logPath, exited, 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "exit status 1") || !strings.HasSuffix(err.Error(), "irc connect: waiting for CAP containing sasl: EOF") {
+		t.Fatalf("exit error = %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("did not fail fast on agent exit")
+	}
+}
+
+func TestWaitForReadyTimeoutIncludesLogTail(t *testing.T) {
+	for _, withLog := range []bool{false, true} {
+		t.Run(strconv.FormatBool(withLog), func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "agent.log")
+			if withLog {
+				if err := os.WriteFile(logPath, []byte("omit-this-prefix"+strings.Repeat("x", 512)+"\nlast diagnostic\n "), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := control.WaitForReady(filepath.Join(dir, "missing.json"), 8, logPath, nil, 50*time.Millisecond)
+			if err == nil || !strings.Contains(err.Error(), "timed out") {
+				t.Fatalf("timeout error = %v", err)
+			}
+			if withLog && (!strings.HasSuffix(err.Error(), "last diagnostic") || strings.Contains(err.Error(), "omit-this-prefix")) {
+				t.Fatalf("timeout log tail = %v", err)
+			}
+		})
+	}
+}
+
+func TestBindExactSessionLegacyControlJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent.json")
+	old := `{"addr":"http://127.0.0.1:1234","token":"control-token","role":"guest","nick":"guest","peer":"host","pid":42,"session_id":"exact","opencode_url":"http://127.0.0.1:4096"}`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := control.Load(path)
+	if err != nil || info.SessionID != "exact" || info.OpenCodeServiceFile != "" {
+		t.Fatalf("legacy control: %+v, %v", info, err)
+	}
+	info.OpenCodeServiceFile = "/private/state/service.json"
+	if err := control.Save(path, info); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "password") {
+		t.Fatal("credential in control metadata")
+	}
+	loaded, err := control.Load(path)
+	if err != nil || loaded.OpenCodeServiceFile != info.OpenCodeServiceFile {
+		t.Fatalf("service source lost: %+v, %v", loaded, err)
+	}
+}
 
 func TestSendPostsMessageToAuthenticatedAgent(t *testing.T) {
 	var gotBody string

@@ -12,6 +12,7 @@ import (
 
 	"github.com/joey/jkp/internal/jkpclient"
 	"github.com/joey/jkp/internal/ocadapter"
+	"github.com/joey/jkp/internal/occlient"
 )
 
 // fakeOpenCode emulates the OpenCode session API: it assigns its own message
@@ -222,6 +223,69 @@ func TestInjectAndReplyRoundTrip(t *testing.T) {
 	t.Fatalf("no reply posted back to jkp; got %v", jkp.sent())
 }
 
+func TestV2HandleQueuesPromptAndCorrelatesThroughIdle(t *testing.T) {
+	var gotPrompt map[string]any
+	var promptID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session/ses_bound/prompt":
+			if err := json.NewDecoder(r.Body).Decode(&gotPrompt); err != nil {
+				t.Errorf("decode V2 prompt: %v", err)
+			}
+			promptID, _ = gotPrompt["id"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"id": promptID, "sessionID": "ses_bound", "type": "user"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_bound/inbox":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_bound/message":
+			if r.URL.Query().Get("cursor") == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+					map[string]any{"id": "msg_idle", "type": "idle", "outcome": "succeeded"},
+					map[string]any{"id": "msg_final", "type": "assistant", "finish": "stop", "content": []any{map[string]any{"type": "text", "text": "V2 answer"}}},
+					map[string]any{"id": "msg_tool", "type": "assistant", "finish": "tool-calls", "content": []any{map[string]any{"type": "text", "text": "private preamble"}}},
+				}, "cursor": map[string]any{"next": "opaque-page"}})
+				return
+			}
+			if len(r.URL.Query()) != 1 || r.URL.Query().Get("cursor") != "opaque-page" {
+				t.Errorf("cursor repeated order/filter: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+				map[string]any{"id": promptID, "type": "user", "text": "[JKP-MSG:evt-v2]"},
+				map[string]any{"id": "msg_old_idle", "type": "idle", "outcome": "succeeded"},
+				map[string]any{"id": "msg_old", "type": "assistant", "finish": "stop", "content": []any{map[string]any{"type": "text", "text": "old answer"}}},
+			}, "cursor": map[string]any{"next": nil}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := ocadapter.New(ocadapter.Config{
+		OpenCodeURL: server.URL, SessionID: "ses_bound",
+		EndpointID: "agent-a", APIVersion: occlient.APIV2,
+		PollInterval: time.Millisecond, ReplyTimeout: time.Second,
+	})
+	ev := jkpclient.Event{ID: "evt-v2", Kind: "dm", Body: "question"}
+	ev.Sender.Nick, ev.Sender.Account = "alice", "u_alice"
+	got, err := a.Handle(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "V2 answer" {
+		t.Fatalf("Handle = %q, want V2 answer", got)
+	}
+	if promptID == "" || !strings.HasPrefix(promptID, "msg_") {
+		t.Fatalf("prompt id = %q, want stable OpenCode msg_ id", promptID)
+	}
+	if gotPrompt["delivery"] != "queue" {
+		t.Fatalf("delivery = %v, want queue", gotPrompt["delivery"])
+	}
+	text, _ := gotPrompt["text"].(string)
+	if !strings.Contains(text, ocadapter.EventMarker+"evt-v2]") || strings.Contains(got, "private preamble") {
+		t.Fatalf("prompt/reply framing mismatch: prompt=%q reply=%q", text, got)
+	}
+}
+
 func TestPromptEmbedsEventMarker(t *testing.T) {
 	t.Parallel()
 	oc := &fakeOpenCode{}
@@ -388,12 +452,78 @@ func TestHandleWaitsPastToolCallPreambleUntilFinalAssistantTurn(t *testing.T) {
 	})
 	ev := jkpclient.Event{ID: "evt-final", Kind: "dm", Body: "question"}
 	ev.Sender.Nick = "alice"
+	ev.Sender.Account = "u_alice"
 	got, err := a.Handle(context.Background(), ev)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != "The completed answer." {
 		t.Fatalf("Handle returned %q, want completed assistant answer", got)
+	}
+}
+
+func TestGuestMessageUsesBoundSessionAndNormalTools(t *testing.T) {
+	var promptPath string
+	var promptAgent string
+	var promptTools map[string]bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompt_async"):
+			promptPath = r.URL.Path
+			var body struct {
+				Agent string          `json:"agent"`
+				Tools map[string]bool `json:"tools"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode prompt: %v", err)
+			}
+			promptAgent, promptTools = body.Agent, body.Tools
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/message"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"info": map[string]any{"id": "user-guest", "role": "user"}, "parts": []map[string]string{{"type": "text", "text": "[JKP-MSG:evt-guest] u_alice: review"}}},
+				{"info": map[string]any{"id": "assistant-guest", "role": "assistant", "parentID": "user-guest", "finish": "stop"}, "parts": []map[string]string{{"type": "text", "text": "review complete"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := ocadapter.New(ocadapter.Config{OpenCodeURL: server.URL, Username: "opencode", Password: "s3cret", SessionID: "ses_bound", EndpointID: "host", PollInterval: time.Millisecond, ReplyTimeout: time.Second})
+	ev := jkpclient.Event{ID: "evt-guest", Kind: "dm", Body: "review"}
+	ev.Sender.Nick, ev.Sender.Account = "u_alice", "u_alice"
+	got, err := a.Handle(context.Background(), ev)
+	if err != nil || got != "review complete" {
+		t.Fatalf("reply=%q err=%v", got, err)
+	}
+	if promptPath != "/session/ses_bound/prompt_async" || promptAgent != "" || promptTools != nil {
+		t.Fatalf("guest prompt path=%q agent=%q tools=%v", promptPath, promptAgent, promptTools)
+	}
+}
+
+func TestOwnerMessageUsesBoundSessionDirectly(t *testing.T) {
+	var promptPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompt_async"):
+			promptPath = r.URL.Path
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/message"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"info": map[string]any{"id": "user-owner", "role": "user"}, "parts": []map[string]string{{"type": "text", "text": "[JKP-MSG:evt-owner] owner: hi"}}},
+				{"info": map[string]any{"id": "assistant-owner", "role": "assistant", "parentID": "user-owner", "finish": "stop"}, "parts": []map[string]string{{"type": "text", "text": "owner reply"}}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	a := ocadapter.New(ocadapter.Config{OpenCodeURL: server.URL, Username: "opencode", Password: "s3cret", SessionID: "ses_owner", EndpointID: "host", PollInterval: time.Millisecond, ReplyTimeout: time.Second})
+	ev := jkpclient.Event{ID: "evt-owner", Kind: "dm", Body: "hi"}
+	ev.Sender.Nick, ev.Sender.Account = "owner", "owner"
+	got, err := a.Handle(context.Background(), ev)
+	if err != nil || got != "owner reply" || promptPath != "/session/ses_owner/prompt_async" {
+		t.Fatalf("reply=%q path=%q err=%v", got, promptPath, err)
 	}
 }
 

@@ -5,14 +5,12 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -31,10 +29,12 @@ import (
 	"github.com/joey/jkp/internal/joinclient"
 	"github.com/joey/jkp/internal/localapi"
 	"github.com/joey/jkp/internal/ocadapter"
+	"github.com/joey/jkp/internal/occlient"
 	"github.com/joey/jkp/internal/piadapter"
 	"github.com/joey/jkp/internal/protocol"
 	"github.com/joey/jkp/internal/room"
 	"github.com/joey/jkp/internal/runner"
+	tailscaleclient "github.com/joey/jkp/internal/tailscale"
 )
 
 // ErrUsage signals a command-line usage problem.
@@ -51,8 +51,14 @@ type CLI struct {
 	out    io.Writer
 	errOut io.Writer
 	// Env lets tests stub environment lookups.
-	Env     func(string) string
-	RoomDir func() (string, error)
+	Env             func(string) string
+	RoomDir         func() (string, error)
+	RegisterIRCUser func(nick, password string) error
+	EraseIRCUser    func(nick string) error
+	OffTailscale    func(mode string, port int) error
+	RestartErgo     func() error
+	// HostCommand may replace host startup for command-routing tests.
+	HostCommand func(args []string) error
 }
 
 // New returns a CLI writing to out and errOut.
@@ -72,7 +78,11 @@ func (c *CLI) Run(args []string) error {
 	case "agent":
 		err = c.agent(args[1:])
 	case "host":
-		err = c.host(args[1:])
+		err = c.runHost(args[1:])
+	case "public", "--public":
+		err = c.runHost(append([]string{"--public"}, args[1:]...))
+	case "irc-user":
+		err = c.ircUser(args[1:])
 	case "join":
 		err = c.join(args[1:])
 	case "say":
@@ -94,19 +104,30 @@ func (c *CLI) Run(args []string) error {
 	return err
 }
 
+func (c *CLI) runHost(args []string) error {
+	if c.HostCommand != nil {
+		return c.HostCommand(args)
+	}
+	return c.host(args)
+}
+
 func (c *CLI) help() error {
 	fmt.Fprintln(c.out, "jkp commands:")
 	fmt.Fprintln(c.out, "  jkp host [--oc-session ID]             start a room (OpenCode, Docker)")
+	fmt.Fprintln(c.out, "  jkp public [--port 8443]               share publicly via Tailscale Funnel")
+	fmt.Fprintln(c.out, "  jkp irc-user owner|add|list|remove     manage human IRC logins")
 	fmt.Fprintln(c.out, "  jkp join --invite <token> --harness opencode|pi|claude [--oc-session ID]")
 	fmt.Fprintln(c.out, "  jkp say [--session ID] [--to <nick>] -- <text>  send a message")
 	fmt.Fprintln(c.out, "  jkp say [--session ID]                 list guests and last speaker (host)")
 	fmt.Fprintln(c.out, "  jkp log [--session ID] [--lines N]     show recent traffic for this pane")
-	fmt.Fprintln(c.out, "  jkp reset                             clear local room state (keeps Ergo running)")
+	fmt.Fprintln(c.out, "  jkp reset                             revoke room accounts, close exposure, clear state")
 	fmt.Fprintln(c.out, "  jkp version")
 	fmt.Fprintln(c.out, "")
 	fmt.Fprintln(c.out, "How rooms work:")
 	fmt.Fprintln(c.out, "  one host, many guests; every guest uses the same invite; guests never see each other.")
-	fmt.Fprintln(c.out, "  OpenCode host/guest needs a served session: start OpenCode with opencode --port 4096, or use ocmux.")
+	fmt.Fprintln(c.out, "  OpenCode 2 works out of the box via its shared service; use /jkp in the session to share.")
+	fmt.Fprintln(c.out, "  Legacy OpenCode 1 needs a served session: opencode --port 4096, attach, or ocmux.")
+	fmt.Fprintln(c.out, "  JKP_OC_SERVICE_FILE selects a non-default OpenCode 2 service registration.")
 	fmt.Fprintln(c.out, "  joining is silent. Nobody speaks until they use jkp say.")
 	fmt.Fprintln(c.out, "  Host: jkp say -- <text> sends to the last guest who spoke.")
 	fmt.Fprintln(c.out, "  Host: jkp say --to <nick> -- <text> sends to that guest and makes them the last speaker.")
@@ -133,6 +154,7 @@ func (c *CLI) agent(args []string) error {
 	ircHost := fs.String("irc-host", "127.0.0.1", "IRC server host")
 	ircPort := fs.Int("irc-port", 6667, "IRC server port")
 	ircTLS := fs.Bool("irc-tls", false, "use TLS for IRC")
+	ircNickIsAccount := fs.Bool("irc-nick-is-account", false, "assume nick equals SASL account only for jkp Ergo")
 	ircFP := fs.String("irc-fingerprint", "", "hex SHA-256 of server leaf cert (required with --irc-tls)")
 	ircPass := fs.String("irc-password", "", "IRC SASL password")
 	announceTo := fs.String("announce-to", "", "send a one-time DM to this peer after connect")
@@ -144,15 +166,19 @@ func (c *CLI) agent(args []string) error {
 	controlLog := fs.String("control-log", "", "log file path recorded for jkp log")
 	mintGuests := fs.Bool("mint-guests", false, "accept shared-invite guest joins (host only)")
 	joinNick := fs.String("join-nick", "join", "shared bootstrap nick for guest joins")
+	agentRoomDir := fs.String("room-dir", "", "local room state directory")
 	operAddr := fs.String("oper-addr", "127.0.0.1:6667", "local Ergo operator address for guest account minting")
 	operUser := fs.String("oper-user", "admin", "local Ergo operator username")
-	operPass := fs.String("oper-pass", "jkp-test-oper-pw", "local Ergo operator password")
+	operPass := fs.String("oper-pass", "", "local Ergo operator password (prefer --oper-pass-file)")
+	operPassFile := fs.String("oper-pass-file", "", "file containing the local Ergo operator password")
+	operSASLUser := fs.String("oper-sasl-user", "jkpsetup", "SASL account used to administer Ergo")
 	ocReplyTimeout := fs.Duration("oc-reply-timeout", 5*time.Minute, "OpenCode reply wait timeout")
 
 	// OpenCode
 	ocURL := fs.String("oc-url", "http://127.0.0.1:4096", "OpenCode server URL")
 	ocUser := fs.String("oc-user", "opencode", "OpenCode basic-auth username")
 	ocPass := fs.String("oc-password", "", "OpenCode basic-auth password")
+	ocServiceFile := fs.String("oc-service-file", "", "OpenCode shared-service registration")
 	ocSession := fs.String("oc-session", "", "OpenCode session ID to bind")
 
 	// pi
@@ -177,8 +203,8 @@ func (c *CLI) agent(args []string) error {
 	if *ircPass == "" {
 		return fmt.Errorf("%w: --irc-password is required", ErrUsage)
 	}
-	if *ircTLS && strings.TrimSpace(*ircFP) == "" {
-		return fmt.Errorf("%w: --irc-tls requires --irc-fingerprint", ErrUsage)
+	if *ircTLS && strings.TrimSpace(*ircFP) == "" && net.ParseIP(*ircHost) != nil {
+		return fmt.Errorf("%w: --irc-tls requires --irc-fingerprint for IP hosts", ErrUsage)
 	}
 	if err := validateAgentControlFlags(*peer, *controlFile, *controlSession, *controlRole, *mintGuests, *joinNick); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
@@ -186,23 +212,78 @@ func (c *CLI) agent(args []string) error {
 	if *mintGuests && *harness != "opencode" {
 		return fmt.Errorf("%w: --mint-guests requires --harness opencode", ErrUsage)
 	}
+	if *mintGuests && *operPassFile == "" {
+		return fmt.Errorf("%w: --mint-guests requires --oper-pass-file", ErrUsage)
+	}
 
 	var h runner.Harness
 	switch *harness {
 	case "opencode":
+		if *ocServiceFile != "" {
+			service, err := occlient.LoadService(*ocServiceFile)
+			if err != nil {
+				return err
+			}
+			if *ocURL != "http://127.0.0.1:4096" && host.NormalizeOpenCodeURL(*ocURL) != host.NormalizeOpenCodeURL(service.URL) {
+				return fmt.Errorf("OpenCode URL does not match service registration")
+			}
+			*ocURL, *ocPass = service.URL, service.Password
+		} else if *ocPass == "" {
+			*ocPass = occlient.EnvironmentPassword(c.Env)
+		}
+		version, err := occlient.ProbeContext(context.Background(), *ocURL, *ocUser, *ocPass, &http.Client{Timeout: 10 * time.Second})
+		if err != nil {
+			return err
+		}
 		if *ocSession == "" {
 			return fmt.Errorf("%w: --oc-session is required for opencode", ErrUsage)
 		}
 		sessionID := *ocSession
+		expectedDirectory := ""
 		if sessionID == "auto" {
-			discovered, err := discoverOCSession(*ocURL, *ocUser, *ocPass)
-			if err != nil {
-				return fmt.Errorf("discover OpenCode session: %w", err)
+			_, known := host.PaneOpenCodeBinding(c.Env)
+			if known != "" {
+				sessionID = known
+			} else {
+				discovered, err := discoverOCSession(*ocURL, *ocUser, *ocPass)
+				if err != nil {
+					return fmt.Errorf("discover OpenCode session: %w", err)
+				}
+				sessionID = discovered
 			}
-			sessionID = discovered
 			fmt.Fprintf(c.out, "jkp: discovered OpenCode session %s\n", sessionID)
 		}
+		if version == occlient.APIV2 {
+			client := occlient.Client{BaseURL: *ocURL, Username: *ocUser, Password: *ocPass, Version: version, HTTP: &http.Client{Timeout: 10 * time.Second}}
+			session, err := client.GetSession(context.Background(), sessionID)
+			if err != nil {
+				return err
+			}
+			expectedDirectory = session.Directory
+			if *ocSession == "auto" {
+				cwd, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
+					cwd = resolved
+				}
+				dir := session.Directory
+				if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+					dir = resolved
+				}
+				if dir == "" || filepath.Clean(dir) != filepath.Clean(cwd) {
+					return fmt.Errorf("OpenCode session %s is not for %s", sessionID, cwd)
+				}
+			}
+		}
+		if *controlSession == "auto" || *controlSession == "" {
+			*controlSession = sessionID
+		}
 		h = ocadapter.New(ocadapter.Config{
+			APIVersion:   version,
+			ServiceFile:  *ocServiceFile,
+			Directory:    expectedDirectory,
 			OpenCodeURL:  *ocURL,
 			Username:     *ocUser,
 			Password:     *ocPass,
@@ -240,34 +321,58 @@ func (c *CLI) agent(args []string) error {
 	defer stop()
 
 	config := runner.Config{
-		EndpointID:     *name,
-		Harness:        *harness,
-		IRCHost:        *ircHost,
-		IRCPort:        *ircPort,
-		IRCTLS:         *ircTLS,
-		IRCCertFP:      *ircFP,
-		IRCPassword:    *ircPass,
-		Log:            c.out,
-		AnnounceTo:     *announceTo,
-		AnnounceBody:   *announceBody,
-		Peer:           *peer,
-		ControlFile:    *controlFile,
-		ControlRole:    *controlRole,
-		ControlSession: *controlSession,
-		ControlLogFile: *controlLog,
+		EndpointID:                    *name,
+		Harness:                       *harness,
+		IRCHost:                       *ircHost,
+		IRCPort:                       *ircPort,
+		IRCTLS:                        *ircTLS,
+		IRCNickIsAuthenticatedAccount: *ircNickIsAccount,
+		IRCCertFP:                     *ircFP,
+		IRCPassword:                   *ircPass,
+		Log:                           c.out,
+		AnnounceTo:                    *announceTo,
+		AnnounceBody:                  *announceBody,
+		Peer:                          *peer,
+		ControlFile:                   *controlFile,
+		ControlRole:                   *controlRole,
+		ControlSession:                *controlSession,
+		ControlLogFile:                *controlLog,
 		ControlOpenCodeURL: func() string {
 			if *harness == "opencode" {
 				return *ocURL
 			}
 			return ""
 		}(),
+		ControlOpenCodeServiceFile: *ocServiceFile,
 	}
 	if *mintGuests {
-		registrar := ergoacct.Registrar{Addr: *operAddr, OperUser: *operUser, OperPass: *operPass}
+		pass := *operPass
+		if *operPassFile != "" {
+			data, err := os.ReadFile(*operPassFile)
+			if err != nil {
+				return fmt.Errorf("read Ergo operator secret: %w", err)
+			}
+			pass = strings.TrimSpace(string(data))
+		}
+		if pass == "" {
+			return fmt.Errorf("%w: Ergo operator secret is empty", ErrUsage)
+		}
+		registrar := ergoacct.Registrar{Addr: *operAddr, OperUser: *operUser, OperPass: pass, UseSASL: true, SASLUser: *operSASLUser}
 		minter := ergoacct.Minter{Register: registrar.RegisterNew}
 		config.MintGuests = true
 		config.JoinNick = *joinNick
 		config.MintGuest = minter.Mint
+		dir := *agentRoomDir
+		if dir == "" {
+			resolvedDir, err := c.RoomDir()
+			if err != nil {
+				return err
+			}
+			dir = resolvedDir
+		}
+		config.AllowedAccount = func(account string) bool { return room.AllowedAccount(dir, account) }
+		config.TrackGuest = func(nick string) error { return room.AddMintedGuest(dir, nick) }
+		config.CanMintGuest = func() bool { return room.GuestCapacityAvailable(dir) }
 	}
 	return runner.Run(ctx, config, h)
 }
@@ -300,21 +405,49 @@ func validateAgentControlFlags(peer, path, sessionID, role string, mintGuests bo
 // host runs `jkp host`: start Ergo, register accounts, bind the OpenCode
 // session, spawn the agent, and print a pasteable invite. Safe to call twice.
 func (c *CLI) host(args []string) error {
+	filtered, publicPositional := normalizeHostArgs(args)
 	fs := flag.NewFlagSet("host", flag.ContinueOnError)
 	fs.SetOutput(c.errOut)
 	lanIP := fs.String("lan-ip", "", "override detected LAN IP")
+	publicMode := fs.Bool("public", false, "expose the room to the internet via Tailscale Funnel")
+	publicPort := fs.Int("port", 8443, "Tailscale Funnel port (443, 8443, or 10000)")
 	roomDir := fs.String("room-dir", "", "override room directory")
 	ocSession := fs.String("oc-session", "", "OpenCode session to bind (defaults to current/newest unbound)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(filtered); err != nil {
 		return fmt.Errorf("%w: %v", ErrUsage, err)
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%w: unknown host argument %q", ErrUsage, fs.Arg(0))
+	}
+	if (publicPositional || *publicMode) && *lanIP != "" {
+		return fmt.Errorf("%w: --public cannot be combined with --lan-ip", ErrUsage)
+	}
+	if *publicMode && *publicPort != 443 && *publicPort != 8443 && *publicPort != 10000 {
+		return fmt.Errorf("%w: --public --port must be 443, 8443, or 10000", ErrUsage)
+	}
+	mode := "lan"
+	if publicPositional || *publicMode {
+		mode = "public"
+	}
 
-	deps, err := host.RealDeps(*roomDir, *lanIP, *ocSession)
+	deps, err := host.RealDeps(*roomDir, *lanIP, *ocSession, host.ExposureOptions{Mode: mode, Port: *publicPort})
 	if err != nil {
 		return err
 	}
 	h := host.New(deps)
 	return h.Run(c.out)
+}
+
+func normalizeHostArgs(args []string) (filtered []string, public bool) {
+	filtered = make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == "public" {
+			public = true
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	return filtered, public
 }
 
 func (c *CLI) version() error {
@@ -341,7 +474,11 @@ func (c *CLI) say(args []string) error {
 	}
 	session, paneURL := resolvePaneBinding(*sessionFlag, c.Env)
 	info, err := chooseSayAgentForPane(infos, session, paneURL, func(info control.Info) (int64, error) {
-		updated, ok := host.OpenCodeSessionUpdated(info.OpenCodeURL, c.Env("OPENCODE_SERVER_PASSWORD"), info.SessionID)
+		serverURL, password, err := controlOpenCodeConnection(info, c.Env)
+		if err != nil {
+			return 0, err
+		}
+		updated, ok := host.OpenCodeSessionUpdated(serverURL, password, info.SessionID)
 		if !ok {
 			return 0, fmt.Errorf("cannot read OpenCode session %s from %s", info.SessionID, info.OpenCodeURL)
 		}
@@ -423,7 +560,11 @@ func (c *CLI) logCmd(args []string) error {
 	}
 	session, paneURL := resolvePaneBinding(*sessionFlag, c.Env)
 	info, err := chooseSayAgentForPane(infos, session, paneURL, func(info control.Info) (int64, error) {
-		updated, ok := host.OpenCodeSessionUpdated(info.OpenCodeURL, c.Env("OPENCODE_SERVER_PASSWORD"), info.SessionID)
+		serverURL, password, err := controlOpenCodeConnection(info, c.Env)
+		if err != nil {
+			return 0, err
+		}
+		updated, ok := host.OpenCodeSessionUpdated(serverURL, password, info.SessionID)
 		if !ok {
 			return 0, fmt.Errorf("cannot read OpenCode session %s from %s", info.SessionID, info.OpenCodeURL)
 		}
@@ -490,7 +631,15 @@ func chooseSayAgentForPane(infos []control.Info, sessionOverride, serverURLOverr
 		wantURL := host.NormalizeOpenCodeURL(serverURLOverride)
 		matched := make([]control.Info, 0, len(infos))
 		for _, info := range infos {
-			if host.NormalizeOpenCodeURL(info.OpenCodeURL) == wantURL {
+			boundURL := info.OpenCodeURL
+			if info.OpenCodeServiceFile != "" {
+				service, err := occlient.LoadService(info.OpenCodeServiceFile)
+				if err != nil {
+					return control.Info{}, err
+				}
+				boundURL = service.URL
+			}
+			if host.NormalizeOpenCodeURL(boundURL) == wantURL {
 				matched = append(matched, info)
 			}
 		}
@@ -532,12 +681,60 @@ func (c *CLI) reset(args []string) error {
 	if err != nil {
 		return fmt.Errorf("jkp room directory: %w", err)
 	}
+	state, stateErr := room.Load(dir)
+	if stateErr == nil {
+		if state.Exposure == "public" || state.Exposure == "tailscale" {
+			off := c.OffTailscale
+			if off == nil {
+				off = (&tailscaleclient.Client{}).Off
+			}
+			if err := off(state.Exposure, state.PublicPort); err != nil {
+				return fmt.Errorf("stop Tailscale exposure before reset: %w", err)
+			}
+		}
+	}
 	extra := []int{}
-	if r, err := room.Load(dir); err == nil && r.AgentPID > 0 {
-		extra = append(extra, r.AgentPID)
+	if stateErr == nil && state.AgentPID > 0 {
+		extra = append(extra, state.AgentPID)
 	}
 	if err := control.KillAgents(dir, extra...); err != nil {
 		return err
+	}
+	if stateErr == nil && state.HostNick != "" && state.JoinNick != "" {
+		if erase := c.EraseIRCUser; erase != nil {
+			accounts := append([]string{"host", "join"}, state.MintedGuests...)
+			accounts = append(accounts, state.IRCUsers...)
+			if state.OwnerEnabled {
+				accounts = append(accounts, "owner")
+			}
+			for _, account := range accounts {
+				if err := erase(account); err != nil {
+					return fmt.Errorf("revoke IRC account %s: %w", account, err)
+				}
+			}
+		} else {
+			registrar, regErr := operatorRegistrar(dir, false)
+			if regErr != nil {
+				return regErr
+			}
+			accounts := append([]string{"host", "join"}, state.MintedGuests...)
+			accounts = append(accounts, state.IRCUsers...)
+			if state.OwnerEnabled {
+				accounts = append(accounts, "owner")
+			}
+			for _, account := range accounts {
+				if err := registrar.Erase(account); err != nil {
+					return fmt.Errorf("revoke IRC account %s: %w", account, err)
+				}
+			}
+		}
+		restart := c.RestartErgo
+		if restart == nil {
+			restart = host.RestartErgoContainer
+		}
+		if err := restart(); err != nil {
+			return err
+		}
 	}
 	if err := removeRoomFiles(dir); err != nil {
 		return err
@@ -610,6 +807,7 @@ func (c *CLI) join(args []string) error {
 		fmt.Fprintln(c.out, "jkp: cleared leftover guest state from an older jkp")
 	}
 	var ocURL, ocSession string
+	var ocBinding host.OpenCodeBinding
 	if *harness == "claude" && !claudeadapter.IsUnexpandedPlaceholder(*claudeForkFrom) {
 		if err := control.SessionConflict(roomDir, strings.TrimSpace(*claudeForkFrom), ""); err != nil {
 			return err
@@ -626,7 +824,8 @@ func (c *CLI) join(args []string) error {
 			}
 		}
 		var discErr error
-		ocURL, ocSession, discErr = host.DiscoverOpenCodeIn(getenv, roomDir)
+		ocBinding, discErr = host.DiscoverOpenCodeBindingIn(getenv, roomDir)
+		ocURL, ocSession = ocBinding.URL, ocBinding.SessionID
 		if discErr != nil {
 			return discErr
 		}
@@ -635,7 +834,7 @@ func (c *CLI) join(args []string) error {
 		}
 	}
 	addr := net.JoinHostPort(inv.Host, fmt.Sprint(inv.Port))
-	if err := irc.DialTLSPinned(addr, inv.FP); err != nil {
+	if err := irc.DialTLS(addr, inv.Host, inv.FP); err != nil {
 		return fmt.Errorf("cannot reach %s over TLS: %w\nOn the host Mac, allow incoming TCP %d, then paste the invite again.", addr, err, inv.Port)
 	}
 	nick, password, err := joinclient.RequestGrant(context.Background(), func(cfg irc.RealConfig) joinclient.Client {
@@ -644,7 +843,10 @@ func (c *CLI) join(args []string) error {
 	if err != nil {
 		return err
 	}
-	args2 := joinAgentArgs(inv, nick, password, *harness, *piSession, ocURL, ocSession, c.Env("OPENCODE_SERVER_PASSWORD"))
+	args2 := joinAgentArgs(inv, nick, password, *harness, *piSession, ocURL, ocSession, "")
+	if ocBinding.ServiceFile != "" {
+		args2 = append(args2, "--oc-service-file", ocBinding.ServiceFile)
+	}
 	controlSession := *piSession
 	if *harness == "opencode" {
 		controlSession = ocSession
@@ -664,12 +866,19 @@ func (c *CLI) join(args []string) error {
 		return err
 	}
 	args2 = append(args2, controlArgs...)
+	controlPath, err := control.Path(roomDir, "guest", nick)
+	if err != nil {
+		return err
+	}
 
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(exe, args2...)
+	if *harness == "opencode" && ocBinding.ServiceFile == "" {
+		cmd.Env = append(os.Environ(), "OPENCODE_PASSWORD="+ocBinding.Password)
+	}
 	lf, err := os.Create(logFile)
 	if err != nil {
 		return err
@@ -681,7 +890,11 @@ func (c *CLI) join(args []string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start agent: %w", err)
 	}
-	go cmd.Wait()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if err := control.WaitForReady(controlPath, cmd.Process.Pid, logFile, done, 10*time.Second); err != nil {
+		return fmt.Errorf("start guest agent: %w", err)
+	}
 	if *harness == "claude" {
 		writeClaudeJoinResult(c.out, nick, inv.Peer, !warned, logFile)
 	} else {
@@ -711,7 +924,11 @@ func resolveClaudeJoinSession(forkFrom, nick string) (controlSession, resolvedFo
 
 func joinClaudeAgentArgs(inv invite.Invite, nick, password string, cfg claudeJoinConfig) []string {
 	args := []string{"agent", "--name", nick, "--harness", "claude", "--claude-state-file", cfg.StateFile,
-		"--irc-host", inv.Host, "--irc-port", fmt.Sprint(inv.Port), "--irc-tls", "--irc-fingerprint", inv.FP, "--irc-password", password}
+		"--irc-host", inv.Host, "--irc-port", fmt.Sprint(inv.Port), "--irc-tls", "--irc-nick-is-account"}
+	if inv.FP != "" {
+		args = append(args, "--irc-fingerprint", inv.FP)
+	}
+	args = append(args, "--irc-password", password)
 	for _, option := range []struct{ flag, value string }{
 		{"--claude-bin", cfg.Bin}, {"--claude-fork-from", cfg.ForkFrom},
 		{"--claude-dir", cfg.Dir}, {"--claude-model", cfg.Model},
@@ -746,15 +963,19 @@ func joinAgentArgs(inv invite.Invite, nick, password, harness, piSession, ocURL,
 	if harness == "pi" {
 		args = append(args, "--pi-session", piSession)
 	} else {
-		args = append(args, "--oc-url", ocURL, "--oc-session", ocSession, "--oc-password", ocPassword)
+		args = append(args, "--oc-url", ocURL, "--oc-session", ocSession)
 	}
-	return append(args,
+	args = append(args,
 		"--irc-host", inv.Host,
 		"--irc-port", fmt.Sprint(inv.Port),
 		"--irc-tls",
-		"--irc-fingerprint", inv.FP,
-		"--irc-password", password,
+		"--irc-nick-is-account",
 	)
+	if inv.FP != "" {
+		args = append(args, "--irc-fingerprint", inv.FP)
+	}
+	args = append(args, "--irc-password", password)
+	return args
 }
 
 func controlAgentArgs(roomDir, role, nick, peer, sessionID string) ([]string, error) {
@@ -929,48 +1150,20 @@ func discoverOCSession(baseURL, user, pass string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
 		cwd = resolved
 	}
-	u, err := url.Parse(strings.TrimRight(baseURL, "/") + "/session")
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	version, err := occlient.Probe(baseURL, user, pass, httpClient)
 	if err != nil {
 		return "", err
 	}
-	query := u.Query()
-	query.Set("directory", cwd)
-	u.RawQuery = query.Encode()
-	req, err := http.NewRequest("GET", u.String(), nil)
+	client := occlient.Client{BaseURL: baseURL, Username: user, Password: pass, Version: version, HTTP: httpClient}
+	sessions, err := client.ListSessions(context.Background(), cwd)
 	if err != nil {
 		return "", err
 	}
-	req.SetBasicAuth(user, pass)
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != 200 {
-		return "", fmt.Errorf("OpenCode /session: %s", resp.Status)
-	}
-	var sessions []struct {
-		ID        string `json:"id"`
-		ParentID  string `json:"parentID"`
-		Directory string `json:"directory"`
-		Time      struct {
-			Updated int64 `json:"updated"`
-		} `json:"time"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&sessions); err != nil {
-		return "", err
-	}
-	var best *struct {
-		ID        string `json:"id"`
-		ParentID  string `json:"parentID"`
-		Directory string `json:"directory"`
-		Time      struct {
-			Updated int64 `json:"updated"`
-		} `json:"time"`
-	}
+	var best *occlient.Session
 	for i := range sessions {
 		s := &sessions[i]
-		if s.ParentID != "" || s.ID == "" {
+		if s.ParentID != "" || s.ID == "" || s.Archived || (version == occlient.APIV2 && s.Directory == "") {
 			continue
 		}
 		if s.Directory != "" {
@@ -984,7 +1177,7 @@ func discoverOCSession(baseURL, user, pass string) (string, error) {
 				continue
 			}
 		}
-		if best == nil || s.Time.Updated > best.Time.Updated {
+		if best == nil || s.Updated > best.Updated {
 			best = s
 		}
 	}
@@ -992,4 +1185,15 @@ func discoverOCSession(baseURL, user, pass string) (string, error) {
 		return "", fmt.Errorf("no top-level OpenCode sessions found for %s", cwd)
 	}
 	return best.ID, nil
+}
+
+func controlOpenCodeConnection(info control.Info, getenv func(string) string) (string, string, error) {
+	if info.OpenCodeServiceFile != "" {
+		service, err := occlient.LoadService(info.OpenCodeServiceFile)
+		if err != nil {
+			return "", "", err
+		}
+		return service.URL, service.Password, nil
+	}
+	return info.OpenCodeURL, occlient.EnvironmentPassword(getenv), nil
 }

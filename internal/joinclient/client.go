@@ -39,7 +39,8 @@ func requestGrant(ctx context.Context, newClient func(irc.RealConfig) Client, in
 	}
 	client := newClient(irc.RealConfig{
 		Host: inv.Host, Port: inv.Port, TLS: true, CertFP: inv.FP,
-		Nick: inv.JoinNick, Account: inv.JoinNick, Password: inv.JoinPassword,
+		NickIsAuthenticatedAccount: true,
+		Nick:                       inv.JoinNick, Account: inv.JoinNick, Password: inv.JoinPassword,
 	})
 	if client == nil {
 		return "", "", fmt.Errorf("join IRC client factory returned nil")

@@ -64,17 +64,7 @@ func (m *muxSender) Send(msg protocol.OutboundMessage) error {
 func TestLivePiAndOpenCodeConversation(t *testing.T) {
 	ergo := ergoAddr(t)
 
-	ocURL := os.Getenv("JKP_OC_URL")
-	if ocURL == "" {
-		ocURL = "http://127.0.0.1:4111"
-	}
-	ocPass := os.Getenv("JKP_OC_PASSWORD")
-	if ocPass == "" {
-		t.Skip("set JKP_OC_PASSWORD to run the live pi/OpenCode conversation")
-	}
-	if !ocReachable(ocURL, ocPass) {
-		t.Skipf("OpenCode server not reachable at %s", ocURL)
-	}
+	ocURL, ocPass, serviceFile, version := liveOpenCode(t)
 	piBin := os.Getenv("JKP_PI_BIN")
 	if piBin == "" {
 		piBin = "pi"
@@ -135,6 +125,7 @@ func TestLivePiAndOpenCodeConversation(t *testing.T) {
 		TurnTimeout: 120 * time.Second,
 	})
 	ocAd := ocadapter.New(ocadapter.Config{
+		APIVersion: version, ServiceFile: serviceFile,
 		OpenCodeURL: ocURL, Username: "opencode", Password: ocPass,
 		SessionID: ocSession, JKPURL: apiSrv.URL, JKPToken: "live-token",
 		EndpointID: "joc", PollInterval: 250 * time.Millisecond,

@@ -4,7 +4,11 @@ description: Host or join a jkp LAN room
 Use `$ARGUMENTS` exactly as provided. Do not rewrite an invite or add flags.
 Do not set JKP_OC_SESSION or other environment variables. This pane is already identified.
 
-- If `$ARGUMENTS` is empty, exactly `host`, or starts with `host `, run `jkp host` plus any flags after `host`.
+- If `$ARGUMENTS` is empty or exactly `host`, run `jkp host`.
+- If `$ARGUMENTS` starts with `host `, run `jkp host` plus the exact remaining arguments.
+- If `$ARGUMENTS` is exactly `public` or starts with `public `, run `jkp public` plus the exact remaining arguments.
+- If `$ARGUMENTS` starts with `--public`, run `jkp --public` plus the exact remaining arguments.
+- If `$ARGUMENTS` is exactly `irc-user` or starts with `irc-user `, run `jkp irc-user` plus any remaining arguments.
 - If `$ARGUMENTS` starts with `jkp1.`, run `jkp join --invite "$ARGUMENTS" --harness opencode`.
 - If `$ARGUMENTS` starts with `say --to `, parse the nick and message, then run `jkp say --to <nick> -- <message>`.
 - If `$ARGUMENTS` starts with `say `, run `jkp say --` followed by the exact text after `say `.

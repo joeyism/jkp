@@ -19,15 +19,20 @@ type stubServer struct {
 	conn net.Conn
 	rd   *bufio.Reader
 
-	mu       sync.Mutex
-	received []string
-	saslDone bool
+	mu           sync.Mutex
+	received     []string
+	saslDone     bool
+	capabilities string
 }
 
 func newStub(t *testing.T) (client net.Conn, s *stubServer) {
+	return newStubWithCapabilities(t, "sasl")
+}
+
+func newStubWithCapabilities(t *testing.T, capabilities string) (client net.Conn, s *stubServer) {
 	t.Helper()
 	a, b := net.Pipe()
-	s = &stubServer{conn: b, rd: bufio.NewReader(b)}
+	s = &stubServer{conn: b, rd: bufio.NewReader(b), capabilities: capabilities}
 	go s.serve(t)
 	return a, s
 }
@@ -46,7 +51,7 @@ func (s *stubServer) serve(t *testing.T) {
 
 		switch {
 		case strings.HasPrefix(line, "CAP LS"):
-			s.write(":stub CAP * LS :sasl")
+			s.write(":stub CAP * LS :" + s.capabilities)
 		case strings.HasPrefix(line, "CAP REQ"):
 			s.write(":stub CAP * ACK :sasl")
 		case line == "AUTHENTICATE PLAIN":
@@ -117,6 +122,58 @@ func TestRealConnectAndSASL(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("client must join configured channels, got %v", stub.lines())
+}
+
+func TestHandshakeRequestsAccountTagWhenAdvertised(t *testing.T) {
+	conn, stub := newStubWithCapabilities(t, "sasl account-tag message-tags")
+	c := newRealClient(t, func() (net.Conn, error) { return conn, nil })
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	for _, line := range stub.lines() {
+		if line == "CAP REQ :sasl account-tag message-tags" {
+			return
+		}
+	}
+	t.Fatalf("account-tag capability not requested: %v", stub.lines())
+}
+
+func TestInboundEventCarriesAccountTag(t *testing.T) {
+	conn, stub := newStub(t)
+	c := newRealClient(t, func() (net.Conn, error) { return conn, nil })
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	stub.write("@account=owner :owner!~u@127.0.0.1 PRIVMSG agent :hello")
+	select {
+	case ev := <-c.Events():
+		if ev.Sender.Nick != "owner" || ev.Sender.Account != "owner" {
+			t.Fatalf("sender = %#v", ev.Sender)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for tagged event")
+	}
+}
+
+func TestInboundEventUsesNickAsAccountOnlyWhenServerContractRequiresIt(t *testing.T) {
+	conn, stub := newStub(t)
+	cfg := irc.RealConfig{Nick: "agent", Account: "agent", Password: "secret", NickIsAuthenticatedAccount: true}
+	c := irc.NewRealClient(cfg).WithDial(func() (net.Conn, error) { return conn, nil })
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	stub.write(":owner!~u@127.0.0.1 PRIVMSG agent :hello")
+	select {
+	case ev := <-c.Events():
+		if ev.Sender.Account != "owner" {
+			t.Fatalf("sender account=%q", ev.Sender.Account)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for untagged authenticated event")
+	}
 }
 
 func TestRealInboundDMEmitsEvent(t *testing.T) {
@@ -342,7 +399,7 @@ func TestRealInboundChunksReassembleToOneEvent(t *testing.T) {
 func TestRealClientMarksAndRemovesHumanSayPrefix(t *testing.T) {
 	t.Parallel()
 	conn, stub := newStub(t)
-	c := newRealClient(t, func() (net.Conn, error) { return conn, nil })
+	c := irc.NewRealClient(irc.RealConfig{Nick: "agent", Account: "agent", Password: "secret"}).WithDial(func() (net.Conn, error) { return conn, nil })
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +428,7 @@ func TestRealClientMarksAndRemovesHumanSayPrefix(t *testing.T) {
 		t.Fatal("outbound manual jkp say was not marked")
 	}
 
-	stub.write(":alice!alice@host PRIVMSG agent :[jkp-human-say] Start a new review volley")
+	stub.write("@account=alice :alice!alice@host PRIVMSG agent :[jkp-human-say] Start a new review volley")
 	select {
 	case ev := <-c.Events():
 		if !ev.HumanInitiated || ev.Body != "Start a new review volley" {
@@ -379,6 +436,29 @@ func TestRealClientMarksAndRemovesHumanSayPrefix(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no human-initiated event received")
+	}
+}
+
+func TestHumanAccountAndHumanSayMarkerSetHumanInitiated(t *testing.T) {
+	conn, stub := newStub(t)
+	c := irc.NewRealClient(irc.RealConfig{Nick: "host", Account: "host", Password: "secret"}).WithDial(func() (net.Conn, error) { return conn, nil })
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	for _, line := range []string{
+		"@account=u_alice :u_alice!~u@127.0.0.1 PRIVMSG host :ordinary human message",
+		"@account=g1a2b3c4 :g1a2b3c4!~u@127.0.0.1 PRIVMSG host :[jkp-human-say] explicit say",
+	} {
+		stub.write(line)
+		select {
+		case ev := <-c.Events():
+			if !ev.HumanInitiated {
+				t.Fatalf("human initiation not recognized: %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for human initiation")
+		}
 	}
 }
 

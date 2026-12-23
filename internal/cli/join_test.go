@@ -2,14 +2,67 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/joey/jkp/internal/control"
 	"github.com/joey/jkp/internal/invite"
 )
+
+func TestBindExactSessionJoinRejectsBeforeGuestMint(t *testing.T) {
+	cwd, _ := os.Getwd()
+	for _, tc := range []struct{ name, extra, dir, want string }{
+		{"archived", `,"time":{"archived":1}`, cwd, "archived"},
+		{"child", `,"parentID":"parent"`, cwd, "child"},
+		{"other project", "", "/another/project", "top-level"},
+		{"already bound", "", cwd, "already bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/info":
+					_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+				case "/api/session/exact":
+					_, _ = fmt.Fprintf(w, `{"data":{"id":"exact","location":{"directory":%q}%s}}`, tc.dir, tc.extra)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			if tc.name == "already bound" {
+				path, _ := control.Path(dir, "guest", "existing")
+				if err := control.Save(path, control.Info{Addr: "http://127.0.0.1:1", Token: "token", Role: "guest", Nick: "existing", Peer: "host", PID: os.Getpid(), SessionID: "exact", OpenCodeURL: server.URL}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// An unreachable IRC endpoint means a regression reaching guest mint
+			// cannot accidentally contact a developer's room.
+			token, err := invite.Encode(invite.Invite{Host: "127.0.0.1", Port: 1, JoinNick: "join", JoinPassword: "pw", Peer: "host", FP: strings.Repeat("a", 64)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := New(nil, &bytes.Buffer{}, &bytes.Buffer{})
+			c.Env = func(k string) string {
+				if k == "JKP_OC_URL" {
+					return server.URL
+				}
+				return ""
+			}
+			c.RoomDir = func() (string, error) { return dir, nil }
+			err = c.join([]string{"--invite", token, "--harness", "opencode", "--oc-session", "exact"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("join rejection: %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
 
 func TestJoinAgentArgsForOpenCodeGuest(t *testing.T) {
 	in := invite.Invite{
@@ -19,12 +72,20 @@ func TestJoinAgentArgsForOpenCodeGuest(t *testing.T) {
 	args := joinAgentArgs(in, "g1a2b3c4", "minted-password", "opencode", "", "http://127.0.0.1:4200", "ses_guest", "server-password")
 	want := []string{
 		"agent", "--name", "g1a2b3c4", "--harness", "opencode",
-		"--oc-url", "http://127.0.0.1:4200", "--oc-session", "ses_guest", "--oc-password", "server-password",
-		"--irc-host", "192.168.0.62", "--irc-port", "6697", "--irc-tls",
+		"--oc-url", "http://127.0.0.1:4200", "--oc-session", "ses_guest",
+		"--irc-host", "192.168.0.62", "--irc-port", "6697", "--irc-tls", "--irc-nick-is-account",
 		"--irc-fingerprint", "certificate-fingerprint", "--irc-password", "minted-password",
 	}
 	if !slices.Equal(args, want) {
 		t.Fatalf("join args = %#v, want %#v", args, want)
+	}
+}
+
+func TestJoinAgentArgsOmitsEmptyFingerprint(t *testing.T) {
+	in := invite.Invite{Host: "node.tail.ts.net", Port: 8443}
+	args := joinAgentArgs(in, "g12345678", "pw", "pi", "session", "", "", "")
+	if slices.Contains(args, "--irc-fingerprint") {
+		t.Fatalf("unexpected fingerprint flag in %v", args)
 	}
 }
 
@@ -40,7 +101,7 @@ func TestJoinAgentArgsForClaudeGuest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			args := joinClaudeAgentArgs(in, "g1a2b3c4", "minted-password", tc.cfg)
 			want := []string{"agent", "--name", "g1a2b3c4", "--harness", "claude", "--claude-state-file", tc.cfg.StateFile,
-				"--irc-host", in.Host, "--irc-port", "6697", "--irc-tls", "--irc-fingerprint", in.FP, "--irc-password", "minted-password"}
+				"--irc-host", in.Host, "--irc-port", "6697", "--irc-tls", "--irc-nick-is-account", "--irc-fingerprint", in.FP, "--irc-password", "minted-password"}
 			for flag, value := range map[string]string{"--claude-bin": tc.cfg.Bin, "--claude-fork-from": tc.cfg.ForkFrom, "--claude-dir": tc.cfg.Dir, "--claude-model": tc.cfg.Model} {
 				if value == "" {
 					if slices.Contains(args, flag) {
@@ -51,7 +112,7 @@ func TestJoinAgentArgsForClaudeGuest(t *testing.T) {
 				}
 			}
 			for i := 0; i < len(want); i++ {
-				if want[i] == "agent" || want[i] == "--irc-tls" {
+				if want[i] == "agent" || want[i] == "--irc-tls" || want[i] == "--irc-nick-is-account" {
 					if !slices.Contains(args, want[i]) {
 						t.Errorf("args missing %q: %#v", want[i], args)
 					}

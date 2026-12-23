@@ -17,14 +17,18 @@ type guestMinter interface {
 }
 
 type hostRoom struct {
-	hostNick string
-	joinNick string
-	minter   guestMinter
-	sender   messageSender
-	monitor  func(string) error
-	logf     func(string, ...any)
-	roster   *roster.Roster
-	joinMu   sync.Mutex
+	hostNick     string
+	joinNick     string
+	minter       guestMinter
+	sender       messageSender
+	monitor      func(string) error
+	logf         func(string, ...any)
+	allowed      func(string) bool
+	trackGuest   func(string) error
+	canMintGuest func() bool
+	joinRequests []time.Time
+	roster       *roster.Roster
+	joinMu       sync.Mutex
 }
 
 func newHostRoom(hostNick, joinNick string, minter guestMinter, sender messageSender, monitor func(string) error, logf func(string, ...any)) *hostRoom {
@@ -45,10 +49,22 @@ func newHostRoom(hostNick, joinNick string, minter guestMinter, sender messageSe
 // HandleInbound consumes join protocol traffic and bootstrap-account messages.
 // Ordinary peer DMs are recorded and returned for harness delivery.
 func (h *hostRoom) HandleInbound(ev protocol.InboundEvent) bool {
+	if ev.Sender.Account == "" || ev.Sender.Account != ev.Sender.Nick {
+		h.log("rejected unauthenticated or mismatched IRC identity nick=%s account=%s", ev.Sender.Nick, ev.Sender.Account)
+		return false
+	}
 	if ev.Kind == protocol.KindDM && joinproto.IsProtocol(ev.Body) {
-		if strings.HasPrefix(ev.Body, "JKP-JOIN ") && ev.Sender.Nick == h.joinNick {
+		if strings.HasPrefix(ev.Body, "JKP-JOIN ") && ev.Sender.Account == h.joinNick {
 			h.handleJoin(ev)
 		}
+		return false
+	}
+	allowed := isRoomAccount(ev.Sender.Account)
+	if h.allowed != nil {
+		allowed = h.allowed(ev.Sender.Account)
+	}
+	if !allowed {
+		h.log("rejected IRC account not intended for room participation: %s", ev.Sender.Account)
 		return false
 	}
 	if ev.Sender.Nick == h.joinNick {
@@ -56,6 +72,29 @@ func (h *hostRoom) HandleInbound(ev protocol.InboundEvent) bool {
 	}
 	if ev.Kind == protocol.KindDM {
 		h.roster.Spoke(ev.Sender.Nick)
+	}
+	return true
+}
+
+func isRoomAccount(account string) bool {
+	if account == "owner" {
+		return true
+	}
+	if len(account) >= 2 && strings.HasPrefix(account, "u_") {
+		for _, r := range account[2:] {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	if len(account) < 2 || len(account) > 9 || account[0] != 'g' {
+		return false
+	}
+	for _, r := range account[1:] {
+		if !(r >= 'a' && r <= 'f' || r >= '0' && r <= '9') {
+			return false
+		}
 	}
 	return true
 }
@@ -68,6 +107,24 @@ func (h *hostRoom) handleJoin(ev protocol.InboundEvent) {
 		h.log("rejected malformed guest join from %s: %v", ev.Sender.Nick, err)
 		return
 	}
+	now := time.Now()
+	cutoff := now.Add(-10 * time.Minute)
+	requests := h.joinRequests[:0]
+	for _, ts := range h.joinRequests {
+		if ts.After(cutoff) {
+			requests = append(requests, ts)
+		}
+	}
+	h.joinRequests = requests
+	if len(h.joinRequests) >= 5 {
+		h.deny(ev, request.Nonce, "guest join rate limit reached; try again later")
+		return
+	}
+	h.joinRequests = append(h.joinRequests, now)
+	if h.canMintGuest != nil && !h.canMintGuest() {
+		h.deny(ev, request.Nonce, "room guest limit reached")
+		return
+	}
 	h.log("guest join request received from %s nonce=%s", ev.Sender.Nick, request.Nonce)
 	if h.minter == nil {
 		h.deny(ev, request.Nonce, "guest account minting is unavailable")
@@ -78,6 +135,13 @@ func (h *hostRoom) handleJoin(ev protocol.InboundEvent) {
 		h.log("guest account mint failed: %v", err)
 		h.deny(ev, request.Nonce, err.Error())
 		return
+	}
+	if h.trackGuest != nil {
+		if err := h.trackGuest(nick); err != nil {
+			h.log("could not persist guest account %s: %v", nick, err)
+			h.deny(ev, request.Nonce, "could not persist guest account")
+			return
+		}
 	}
 	sealed, err := joinproto.SealGrant(request, joinproto.Grant{Nick: nick, Password: password})
 	if err != nil {
@@ -149,6 +213,7 @@ func (h *hostRoom) send(to, body string, humanInitiated bool) (string, error) {
 		Body:           body,
 		InReplyTo:      id,
 		HumanInitiated: humanInitiated,
+		PlainLines:     protocol.IsHumanAccount(target),
 	}); err != nil {
 		return "", err
 	}

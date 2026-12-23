@@ -40,6 +40,31 @@ func TestInviteV2RequiresJoinCredentials(t *testing.T) {
 	}
 }
 
+func TestInviteAllowsEmptyFingerprintForDNSHost(t *testing.T) {
+	in := invite.Invite{Host: "node.tail.ts.net", Port: 8443, JoinNick: "join", JoinPassword: "pw", Peer: "host"}
+	tok, err := invite.Encode(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := invite.Decode(tok); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInviteRequiresFingerprintForIPHost(t *testing.T) {
+	in := invite.Invite{Host: "192.168.1.5", Port: 6697, JoinNick: "join", JoinPassword: "pw", Peer: "host"}
+	if _, err := invite.Encode(in); err == nil {
+		t.Fatal("IP invite without certificate fingerprint was accepted")
+	}
+}
+
+func TestInviteRejectsMalformedDNSHost(t *testing.T) {
+	in := invite.Invite{Host: "node.example/path", Port: 6697, JoinNick: "join", JoinPassword: "pw", Peer: "host", FP: strings.Repeat("ab", 32)}
+	if _, err := invite.Encode(in); err == nil {
+		t.Fatal("malformed host was accepted")
+	}
+}
+
 func TestInviteV1IsRejectedWithResetHint(t *testing.T) {
 	t.Parallel()
 	old := `{"v":1,"host":"192.168.0.62","port":6697,"nick":"guest","password":"pw","peer":"host","fp":"` + strings.Repeat("ab", 32) + `"}`

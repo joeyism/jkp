@@ -102,12 +102,14 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "se
 	})
 	bin := buildE2EBinary(t)
 	stateDir := t.TempDir()
+	operPassFile := prepareE2EMinting(t, ergo, stateDir, hostPass, joinPass)
 	hostAgent := startE2EAgent(t, bin, stateDir, []string{
 		"agent", "--name", hostNick, "--harness", "opencode",
 		"--oc-url", hostOC.URL(), "--oc-password", "host-secret", "--oc-session", hostSession,
 		"--irc-host", hostAddr, "--irc-port", strconv.Itoa(port), "--irc-password", hostPass,
 		"--control-role", "host", "--control-file", filepath.Join(stateDir, "agent-host.json"), "--control-session", hostSession,
-		"--mint-guests", "--join-nick", joinNick, "--oper-addr", ergo, "--oper-user", operUser, "--oper-pass", operPass,
+		"--mint-guests", "--room-dir", stateDir, "--join-nick", joinNick,
+		"--oper-addr", ergo, "--oper-user", operUser, "--oper-pass-file", operPassFile,
 	})
 	t.Cleanup(func() { stopE2EAgent(hostAgent) })
 	waitForFile(t, filepath.Join(stateDir, "agent-host.json"), 5*time.Second)

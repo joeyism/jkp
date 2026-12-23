@@ -30,15 +30,16 @@ const (
 
 // Info describes the local agent's control endpoint and room role.
 type Info struct {
-	Addr        string `json:"addr"`
-	Token       string `json:"token"`
-	Role        string `json:"role"`
-	Nick        string `json:"nick"`
-	Peer        string `json:"peer"`
-	PID         int    `json:"pid"`
-	SessionID   string `json:"session_id"`
-	OpenCodeURL string `json:"opencode_url,omitempty"`
-	LogFile     string `json:"log_file,omitempty"`
+	Addr                string `json:"addr"`
+	Token               string `json:"token"`
+	Role                string `json:"role"`
+	Nick                string `json:"nick"`
+	Peer                string `json:"peer"`
+	PID                 int    `json:"pid"`
+	SessionID           string `json:"session_id"`
+	OpenCodeURL         string `json:"opencode_url,omitempty"`
+	OpenCodeServiceFile string `json:"opencode_service_file,omitempty"`
+	LogFile             string `json:"log_file,omitempty"`
 }
 
 // AgentPaths returns role-specific files in host-then-guest order.
@@ -92,10 +93,75 @@ func Save(path string, info Info) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".jkp-control-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+// WaitForReady waits for the new agent to publish its control endpoint.
+// A previous agent's control file and transient read errors are not readiness.
+func WaitForReady(controlPath string, pid int, logPath string, exited <-chan error, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		// Prefer a known exit over a control file left behind by that process.
+		select {
+		case err := <-exited:
+			return agentStartupError(fmt.Errorf("agent exited before becoming ready: %v", err), logPath)
+		default:
+		}
+		if info, err := Load(controlPath); err == nil && info.PID == pid {
+			return nil
+		}
+		select {
+		case err := <-exited:
+			return agentStartupError(fmt.Errorf("agent exited before becoming ready: %v", err), logPath)
+		case <-timer.C:
+			return agentStartupError(fmt.Errorf("timed out waiting for agent readiness after %s", timeout), logPath)
+		case <-ticker.C:
+		}
+	}
+}
+
+func agentStartupError(err error, logPath string) error {
+	log, openErr := os.Open(logPath)
+	if openErr != nil {
+		return err
+	}
+	defer log.Close()
+	info, statErr := log.Stat()
+	if statErr != nil {
+		return err
+	}
+	offset := info.Size() - 512
+	if offset < 0 {
+		offset = 0
+	}
+	if _, seekErr := log.Seek(offset, io.SeekStart); seekErr != nil {
+		return err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(log, 512))
+	if tail := strings.TrimSpace(string(data)); readErr == nil && tail != "" {
+		return fmt.Errorf("%w\n%s", err, tail)
+	}
+	return err
 }
 
 // Load reads local control metadata and provides actionable missing-state help.

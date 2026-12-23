@@ -16,6 +16,347 @@ import (
 	"github.com/joey/jkp/internal/room"
 )
 
+func TestDiscoverOpenCodeBindsV2SessionOnSharedServer(t *testing.T) {
+	cwd := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}`))
+		case "/api/session/ses_v2":
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"ses_v2","time":{"updated":20},"location":{"directory":%q}}}`, cwd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	values := map[string]string{
+		"JKP_OC_URL":          server.URL,
+		"OPENCODE_SESSION_ID": "ses_v2",
+	}
+	gotURL, gotSession, err := discoverOpenCodeWithProcess(
+		func(key string) string { return values[key] },
+		func(string) string { return "" },
+		t.TempDir(), cwd, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotURL != server.URL || gotSession != "ses_v2" {
+		t.Fatalf("binding = (%q, %q), want (%q, ses_v2)", gotURL, gotSession, server.URL)
+	}
+}
+
+func TestDiscoverOpenCodeServerAuthIsAuthoritative(t *testing.T) {
+	cwd := t.TempDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/info" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// A legacy path route must not override an authentication failure.
+		if r.URL.Path == "/path" {
+			_, _ = fmt.Fprintf(w, `{"directory":%q}`, cwd)
+			return
+		}
+		if r.URL.Path == "/session" {
+			_, _ = fmt.Fprintf(w, `[{"id":"s","directory":%q}]`, cwd)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	_, _, err := discoverOpenCodeWithProcess(func(k string) string {
+		if k == "JKP_OC_URL" {
+			return server.URL
+		}
+		return ""
+	}, nil, t.TempDir(), cwd, nil)
+	if err == nil {
+		t.Fatal("authentication failure bypassed")
+	}
+}
+
+func TestBindExactSessionReusableV2(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session/a":
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"a","location":{"directory":%q}}}`, cwd)
+		case "/api/session/missing":
+			_, _ = w.Write([]byte(`{"data":{"id":"missing"}}`))
+		default:
+			t.Errorf("unexpected V2 read %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	info := control.Info{OpenCodeURL: server.URL, SessionID: "a"}
+	if err := validateReusableHostBindingForPane(info, server.URL, "a", cwd, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateReusableHostBindingForPane(info, server.URL, "b", cwd, ""); err == nil {
+		t.Fatal("neighbor session accepted")
+	}
+	if err := validateReusableHostBindingForPane(info, server.URL, "a", t.TempDir(), ""); err == nil {
+		t.Fatal("other project accepted")
+	}
+	info.SessionID = "missing"
+	if err := validateReusableHostBindingForPane(info, server.URL, "missing", cwd, ""); err == nil {
+		t.Fatal("missing directory accepted")
+	}
+}
+
+func TestDiscoverOpenCodeServerCredentials(t *testing.T) {
+	for _, mode := range []string{"scan", "explicit unrelated", "explicit same", "environment override", "server flag", "server equals", "standalone"} {
+		t.Run(mode, func(t *testing.T) {
+			cwd := t.TempDir()
+			env := map[string]string{"HOME": t.TempDir(), "XDG_STATE_HOME": t.TempDir(), "JKP_OC_SESSION": "exact"}
+			getenv := func(k string) string { return env[k] }
+			secret := "registration-only"
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, pass, _ := r.BasicAuth()
+				want := secret
+				if mode == "environment override" {
+					want = "env-secret"
+				}
+				if pass != want {
+					t.Errorf("service password = %q, want scoped credential", pass)
+				}
+				if mode == "scan" {
+					http.NotFound(w, r)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/info":
+					_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+				case "/api/session/exact":
+					_, _ = fmt.Fprintf(w, `{"data":{"id":"exact","location":{"directory":%q}}}`, cwd)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer service.Close()
+			sibling := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, pass, _ := r.BasicAuth()
+				if pass != "" {
+					t.Error("registration credential leaked to sibling")
+				}
+				switch r.URL.Path {
+				case "/path":
+					_, _ = fmt.Fprintf(w, `{"directory":%q}`, cwd)
+				case "/session/exact":
+					_, _ = fmt.Fprintf(w, `{"id":"exact","directory":%q}`, cwd)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer sibling.Close()
+			path := filepath.Join(t.TempDir(), "service.json")
+			data, _ := json.Marshal(map[string]any{"url": service.URL, "password": secret, "pid": os.Getpid()})
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			env["JKP_OC_SERVICE_FILE"] = path
+			command := ""
+			switch mode {
+			case "explicit unrelated":
+				env["JKP_OC_URL"] = sibling.URL
+			case "explicit same":
+				env["JKP_OC_URL"] = service.URL
+			case "environment override":
+				env["JKP_OC_URL"], env["OPENCODE_PASSWORD"] = service.URL, "env-secret"
+			case "server flag":
+				env["OPENCODE_PID"] = "1"
+				command = "opencode --server " + service.URL + " --session exact"
+			case "server equals":
+				env["OPENCODE_PID"] = "1"
+				command = "opencode --server=" + service.URL + " --session exact"
+			case "standalone":
+				env["OPENCODE_PID"] = "1"
+				command = "opencode --standalone"
+			}
+			var b OpenCodeBinding
+			_, _, err := discoverOpenCodeBindingWithProcess(getenv, func(string) string { return command }, t.TempDir(), cwd, []string{sibling.URL}, &b)
+			if mode == "standalone" {
+				if err == nil || !strings.Contains(err.Error(), "standalone") {
+					t.Fatalf("standalone: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := service.URL
+			if mode == "scan" || mode == "explicit unrelated" {
+				want = sibling.URL
+			}
+			if b.URL != want || b.SessionID != "exact" {
+				t.Fatalf("binding %+v", b)
+			}
+			if b.URL == sibling.URL && (b.Password != "" || b.ServiceFile != "") {
+				t.Fatal("sibling inherited registration")
+			}
+		})
+	}
+}
+
+func TestBindExactSessionHostAndPublic(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, _ := r.BasicAuth()
+		if pass != "private-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session/a", "/api/session/b":
+			_, _ = fmt.Fprintf(w, `{"data":{"id":%q,"location":{"directory":%q}}}`, strings.TrimPrefix(r.URL.Path, "/api/session/"), cwd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer service.Close()
+	path := filepath.Join(t.TempDir(), "service.json")
+	data, _ := json.Marshal(map[string]any{"url": service.URL, "password": "private-secret", "pid": os.Getpid()})
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JKP_OC_URL", service.URL)
+	t.Setenv("JKP_OC_SERVICE_FILE", path)
+	t.Setenv("OPENCODE_PASSWORD", "")
+	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
+	t.Setenv("JKP_OC_PASSWORD", "")
+	for _, mode := range []string{"lan", "public"} {
+		for _, id := range []string{"a", "b"} {
+			deps, err := RealDeps(t.TempDir(), "", id, ExposureOptions{Mode: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if deps.OpenCodeSession != id || deps.OpenCodeServiceFile != path {
+				t.Fatalf("lost binding: %+v", deps)
+			}
+			args := New(deps).agentArgs(room.Room{})
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "private-secret") || strings.Contains(joined, "--oc-password") {
+				t.Fatal("secret in argv")
+			}
+			if !strings.Contains(joined, "--oc-service-file "+path) {
+				t.Fatal("missing registration source")
+			}
+		}
+	}
+}
+
+func TestBindExactSessionPlainV2HostAndPublic(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, _ := r.BasicAuth()
+		if pass != "private-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1}`))
+		case "/api/session/exact":
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"exact","location":{"directory":%q}}}`, cwd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer service.Close()
+	path := filepath.Join(t.TempDir(), "service.json")
+	data, _ := json.Marshal(map[string]any{"url": service.URL, "password": "private-secret", "pid": os.Getpid()})
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"JKP_OC_SERVICE_FILE": path, "OPENCODE_PID": "123", "OPENCODE_SESSION_ID": "exact", "HOME": t.TempDir()}
+	for _, mode := range []string{"lan", "public"} {
+		deps, err := realDepsWithProcess(func(k string) string { return env[k] }, func(string) string { return "opencode" }, t.TempDir(), "", "", ExposureOptions{Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deps.OpenCodeSession != "exact" || deps.OpenCodeServiceFile != path || deps.OpenCodeURL != service.URL {
+			t.Fatalf("lost plain V2 binding: %+v", deps)
+		}
+		roomDir := t.TempDir()
+		writeLiveHostRoom(t, roomDir, service.URL, "exact")
+		deps, err = realDepsWithProcess(func(k string) string { return env[k] }, func(string) string { return "opencode" }, roomDir, "", "", ExposureOptions{Mode: mode})
+		if err != nil || deps.OpenCodeSession != "exact" || deps.OpenCodeServiceFile != path {
+			t.Fatalf("plain V2 reuse: %+v, %v", deps, err)
+		}
+		before, err := os.ReadFile(filepath.Join(roomDir, "room.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = realDepsWithProcess(func(k string) string { return env[k] }, func(string) string { return "opencode" }, roomDir, "", "neighbor", ExposureOptions{Mode: mode})
+		if err == nil {
+			t.Fatal("reused neighboring session")
+		}
+		after, err := os.ReadFile(filepath.Join(roomDir, "room.json"))
+		if err != nil || string(before) != string(after) {
+			t.Fatal("mismatch mutated room state")
+		}
+	}
+}
+
+func TestDiscoverOpenCodeUsesV2SharedServiceForPlainTUI(t *testing.T) {
+	cwd := t.TempDir()
+	state := t.TempDir()
+	var authSeen bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if ok && user == "opencode" && pass == "service-secret" {
+			authSeen = true
+		}
+		switch r.URL.Path {
+		case "/api/info":
+			_, _ = w.Write([]byte(`{"version":"2.4.3","pid":1,"urls":[],"paths":{"tmp":"/tmp"}}`))
+		case "/api/session/ses_v2":
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"ses_v2","time":{"updated":20},"location":{"directory":%q}}}`, cwd)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	registration, err := json.Marshal(map[string]any{
+		"url": server.URL, "password": "service-secret", "pid": os.Getpid(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceDir := filepath.Join(state, "opencode")
+	if err := os.MkdirAll(serviceDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serviceDir, "service.json"), registration, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"XDG_STATE_HOME":      state,
+		"OPENCODE_PID":        "1",
+		"OPENCODE_SESSION_ID": "ses_v2",
+	}
+	gotURL, gotSession, err := discoverOpenCodeWithProcess(
+		func(key string) string { return values[key] },
+		func(string) string { return "opencode" },
+		t.TempDir(), cwd, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotURL != server.URL || gotSession != "ses_v2" || !authSeen {
+		t.Fatalf("binding = (%q, %q), authenticated=%t", gotURL, gotSession, authSeen)
+	}
+}
+
 func TestDiscoverOpenCodeHonorsExplicitBinding(t *testing.T) {
 	cwd := t.TempDir()
 	server := newOpenCodeTestServer(t, "/path", fmt.Sprintf(`{"directory":%q,"worktree":%q}`, cwd, cwd), fmt.Sprintf(`[{"id":"ses_selected","directory":%q,"time":{"updated":10}}]`, cwd))

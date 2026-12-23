@@ -6,10 +6,9 @@
 // server already exposes exact-session prompting and message retrieval, so no
 // plugin is required to deliver participant input into a live session.
 //
-// Correlation: OpenCode generates its own message IDs and ignores a supplied
-// one, so each prompt embeds a jkp event marker. The adapter finds the user
-// message carrying that marker, then matches the assistant reply through its
-// parentID. This stays correct when several prompts are in flight at once.
+// V1 correlation uses an embedded event marker and assistant parentID. V2 uses
+// a deterministic queued message ID and an unambiguous successful turn boundary;
+// additional local steering fails closed rather than forwarding unrelated text.
 package ocadapter
 
 import (
@@ -21,9 +20,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joey/jkp/internal/jkpclient"
+	"github.com/joey/jkp/internal/occlient"
+	"github.com/joey/jkp/internal/protocol"
 )
 
 // EventMarker prefixes participant input so the adapter can find the exact
@@ -40,6 +42,9 @@ type Config struct {
 	JKPURL      string // e.g. http://127.0.0.1:8443
 	JKPToken    string // local API bearer token
 	EndpointID  string // jkp endpoint id this adapter serves
+	APIVersion  occlient.APIVersion
+	ServiceFile string // optional shared-service registration for rotation recovery
+	Directory   string // expected session location when known
 
 	// PollInterval bounds how long one reply waits before re-checking OpenCode.
 	PollInterval time.Duration
@@ -86,15 +91,22 @@ type Adapter struct {
 	cfg    Config
 	hc     *http.Client
 	client *jkpclient.Client
+	oc     *occlient.Client
+	mu     sync.Mutex
 }
 
 // New returns an adapter for cfg. The HTTP client timeout is generous because
 // OpenCode's model turns are slow and long-polls are held open.
 func New(cfg Config) *Adapter {
 	cfg = cfg.withDefaults()
+	// Direct library users retain the historical V1 contract unless the
+	// caller has positively detected V2.
+	if cfg.APIVersion == 0 {
+		cfg.APIVersion = occlient.APIV1
+	}
 	return &Adapter{
 		cfg:    cfg,
-		hc:     &http.Client{Timeout: 0}, // per-request contexts bound each call
+		hc:     occlient.SafeHTTPClient(&http.Client{Timeout: 0}), // per-request contexts bound each call
 		client: jkpclient.New(cfg.JKPURL, cfg.JKPToken, cfg.EndpointID),
 	}
 }
@@ -153,7 +165,11 @@ func (a *Adapter) Run(ctx context.Context) error {
 				_ = a.NotifyError(ctx, jkpclient.LocalOnlyNotice(ev.SenderName(), len(decision.Body)))
 			}
 			continue
-		case jkpclient.ActionAckOnly, jkpclient.ActionEmpty:
+		case jkpclient.ActionAckOnly:
+			if !protocol.IsHumanAccount(ev.Sender.Account) {
+				continue
+			}
+		case jkpclient.ActionEmpty:
 			continue
 		}
 		if err := a.client.DispatchReply(ctx, ev.ID, decision.Body); err != nil {
@@ -166,6 +182,13 @@ func (a *Adapter) Run(ctx context.Context) error {
 // assistant's reply text. It does not send anything back; the caller decides
 // how to route the reply (local API dispatch or direct IRC).
 func (a *Adapter) Handle(ctx context.Context, ev jkpclient.Event) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg.APIVersion == occlient.APIV2 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.cfg.ReplyTimeout)
+		defer cancel()
+	}
 	userMsgID, err := a.inject(ctx, ev)
 	if err != nil {
 		return "", err
@@ -176,6 +199,11 @@ func (a *Adapter) Handle(ctx context.Context, ev jkpclient.Event) (string, error
 // NotifyError injects a one-way delivery notice into the bound OpenCode session.
 // It deliberately does not poll for or forward the resulting assistant turn.
 func (a *Adapter) NotifyError(ctx context.Context, notice string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg.APIVersion == occlient.APIV2 {
+		return a.openCodeClient().QueueNotice(ctx, a.cfg.SessionID, a.cfg.EndpointID, notice)
+	}
 	payload := map[string]any{
 		"parts": []map[string]any{{"type": "text", "text": notice}},
 	}
@@ -185,7 +213,10 @@ func (a *Adapter) NotifyError(ctx context.Context, notice string) error {
 // inject submits the participant input as one user message and returns the
 // OpenCode message ID it was assigned.
 func (a *Adapter) inject(ctx context.Context, ev jkpclient.Event) (string, error) {
-	body := fmt.Sprintf("%s%s] %s:\n%s\n\n%s", EventMarker, ev.ID, ev.SenderName(), jkpclient.InboundGuidance(), ev.Body)
+	body := fmt.Sprintf("%s%s] %s:\n%s\n\n%s", EventMarker, ev.ID, ev.SenderName(), jkpclient.InboundGuidanceFor(ev.Sender.Account), ev.Body)
+	if a.cfg.APIVersion == occlient.APIV2 {
+		return a.openCodeClient().QueuePrompt(ctx, a.cfg.SessionID, a.cfg.EndpointID, ev.ID, body)
+	}
 
 	payload := map[string]any{
 		"parts": []map[string]any{{"type": "text", "text": body}},
@@ -196,6 +227,13 @@ func (a *Adapter) inject(ctx context.Context, ev jkpclient.Event) (string, error
 
 	// OpenCode assigns the message ID; locate it by the embedded marker.
 	return a.findUserMessage(ctx, ev.ID)
+}
+
+func (a *Adapter) openCodeClient() *occlient.Client {
+	if a.oc == nil {
+		a.oc = &occlient.Client{BaseURL: a.cfg.OpenCodeURL, Username: a.cfg.Username, Password: a.cfg.Password, Version: a.cfg.APIVersion, HTTP: a.hc, ServiceFile: a.cfg.ServiceFile, SessionID: a.cfg.SessionID, Directory: a.cfg.Directory}
+	}
+	return a.oc
 }
 
 // findUserMessage scans the session for the user message carrying this
@@ -227,6 +265,11 @@ func (a *Adapter) findUserMessage(ctx context.Context, eventID string) (string, 
 // awaitReply waits for the assistant message whose parentID matches the user
 // message we submitted, and returns its text.
 func (a *Adapter) awaitReply(ctx context.Context, userMsgID string) (string, error) {
+	if a.cfg.APIVersion == occlient.APIV2 {
+		ctx, cancel := context.WithTimeout(ctx, a.cfg.ReplyTimeout)
+		defer cancel()
+		return a.openCodeClient().AwaitV2Reply(ctx, a.cfg.SessionID, userMsgID, a.cfg.PollInterval)
+	}
 	deadline := time.Now().Add(a.cfg.ReplyTimeout)
 	for time.Now().Before(deadline) {
 		msgs, err := a.messages(ctx)
